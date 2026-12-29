@@ -1,0 +1,65 @@
+/// The shared router model.
+///
+/// This is the same problem statement photonip's
+/// `packages/photonip/src/eda/layout/grid-router.ts` consumes
+/// (`RoutingTerminal[]` + `GridRouterOptions`), expressed as Blood types so
+/// the two routers can be driven from one netlist JSON and compared.
+namespace bloodspill.model
+
+/// One routing layer in the stack.
+@derive(Copy, Eq, std.Json)
+pub struct Layer {
+    /// Preferred direction: true = horizontal, false = vertical.
+    horizontal: bool,
+    /// Per-step traversal cost on this layer, in grid units (scaled x1000).
+    cost: u64,
+    /// Vias may connect to this layer.
+    via_ok: bool,
+}
+
+/// A terminal (pin) of a net.
+@derive(Copy, Eq, std.Json)
+pub struct Term {
+    id: u64,
+    x: u32,
+    y: u32,
+    layer: u32,
+}
+
+/// One net: a list of terminals that must be connected as a chain.
+@derive(std.Json)
+pub struct Net {
+    name: str,
+    kind: u32,
+    terms: Vec<Term>,
+}
+
+/// A blocked rectangle — an obstacle the router must not traverse.
+///
+/// `layers` is the list of layer indices the rectangle blocks. An empty list
+/// means every layer (the common case for a keep-out).
+@derive(Copy, Eq, std.Json)
+pub struct Block {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    /// First layer blocked (inclusive).
+    layer_lo: u32,
+    /// Last layer blocked (inclusive). If layer_lo > layer_hi, every layer.
+    layer_hi: u32,
+}
+
+/// The routing problem.
+@derive(std.Json)
+pub struct Problem {
+    name: str,
+    grid_um: f64,
+    die_x1: f64,
+    die_y1: f64,
+    max_iter: u64,
+    layers: Vec<Layer>,
+    nets: Vec<Net>,
+    /// Obstacles. Optional in JSON so a problem without them needs no field.
+    blocks: Option<Vec<Block>>,
+}

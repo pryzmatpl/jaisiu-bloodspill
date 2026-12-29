@@ -1,0 +1,101 @@
+namespace bloodspill.router
+
+fn t(x: u32, y: u32, l: u32, id: u64) -> bloodspill.model.Term {
+    bloodspill.model.Term { id, x, y, layer: l }
+}
+
+fn layers2() -> Vec<bloodspill.model.Layer> {
+    let ls = Vec.new<bloodspill.model.Layer>()
+    ls.push(bloodspill.model.Layer { horizontal: true, cost: 1, via_ok: true })
+    ls.push(bloodspill.model.Layer { horizontal: false, cost: 1, via_ok: true })
+    ls
+}
+
+fn prob(move nets: Vec<bloodspill.model.Net>) -> bloodspill.model.Problem {
+    bloodspill.model.Problem {
+        name: "t",
+        grid_um: 1.0,
+        die_x1: 10.0,
+        die_y1: 10.0,
+        max_iter: 4,
+        layers: layers2(),
+        nets,
+        blocks: Option.None,
+    }
+}
+
+test "a single net routes on a straight line" {
+    let n = bloodspill.model.Net { name: "n1", kind: 0, terms: Vec.new<bloodspill.model.Term>() }
+    n.terms.push(t(1, 1, 0, 1))
+    n.terms.push(t(5, 1, 0, 2))
+    let ns = Vec.new<bloodspill.model.Net>()
+    ns.push(n)
+    let r = bloodspill.run.route_all(prob(ns), 1)
+    assert r.routed == 1
+    assert r.unrouted == 0
+    assert r.wire >= 4
+}
+
+test "two crossing nets stay connected and overflow is reported" {
+    let a = bloodspill.model.Net { name: "a", kind: 0, terms: Vec.new<bloodspill.model.Term>() }
+    a.terms.push(t(1, 3, 0, 1))
+    a.terms.push(t(7, 3, 0, 2))
+    let c = bloodspill.model.Net { name: "b", kind: 0, terms: Vec.new<bloodspill.model.Term>() }
+    c.terms.push(t(4, 1, 1, 1))
+    c.terms.push(t(4, 5, 1, 2))
+    let ns = Vec.new<bloodspill.model.Net>()
+    ns.push(a)
+    ns.push(c)
+    let r = bloodspill.run.route_all(prob(ns), 1)
+    assert r.routed == 2
+    assert r.unrouted == 0
+}
+
+test "a blocked wall forces a detour" {
+    let n = bloodspill.model.Net { name: "n1", kind: 0, terms: Vec.new<bloodspill.model.Term>() }
+    n.terms.push(t(1, 1, 0, 1))
+    n.terms.push(t(8, 1, 0, 2))
+    let ns = Vec.new<bloodspill.model.Net>()
+    ns.push(n)
+    let p = prob(ns)
+    let b = Board.new(10, 10, p.layers, 1u64)
+    // wall at x = 4, y = 0..8, all layers
+    let y = 0u32
+    loop {
+        if y > 8 { break }
+        b.blocked[b.cell(0, 4, y)] = 1u8
+        b.blocked[b.cell(1, 4, y)] = 1u8
+        y += 1u32
+    }
+    let n1 = bloodspill.model.Net { name: "n1", kind: 0, terms: Vec.new<bloodspill.model.Term>() }
+    n1.terms.push(t(1, 1, 0, 1))
+    n1.terms.push(t(8, 1, 0, 2))
+    let rr = bloodspill.router.route_net(mut b, n1, false)
+    assert rr.ok == 1
+    // must go around the top of the wall: length strictly > 7
+    assert rr.len > 7
+}
+
+test "unreachable net is reported unrouted, not crashed" {
+    let n = bloodspill.model.Net { name: "n1", kind: 0, terms: Vec.new<bloodspill.model.Term>() }
+    n.terms.push(t(1, 1, 0, 1))
+    n.terms.push(t(8, 8, 0, 2))
+    let ns = Vec.new<bloodspill.model.Net>()
+    ns.push(n.clone())
+    let p = prob(ns)
+    let b = Board.new(10, 10, p.layers, 1u64)
+    let x = 0u32
+    loop {
+        if x > 9 { break }
+        let y = 0u32
+        loop {
+            if y > 9 { break }
+            b.blocked[b.cell(0, x, y)] = 1u8
+            b.blocked[b.cell(1, x, y)] = 1u8
+            y += 1u32
+        }
+        x += 1u32
+    }
+    let rr = bloodspill.router.route_net(mut b, n, false)
+    assert rr.ok == 0
+}

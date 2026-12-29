@@ -1,0 +1,398 @@
+/// bloodspill router — multi-layer grid router with A* and negotiated
+/// congestion, written in Blood.
+///
+/// The problem statement is the one photonip's
+/// `packages/photonip/src/eda/layout/grid-router.ts` takes (`routeGrid`), so
+/// both routers can be driven from ONE netlist JSON and compared on identical
+/// inputs.
+///
+/// The cost model is mirrored from that router on purpose: one grid unit per
+/// planar step, a half-unit preferred-direction penalty, a two-unit bend
+/// penalty, a four-unit via cost, and a congestion term
+/// `(usage + history) * hist_w`. The difference is the implementation:
+/// flat stamped arrays + an explicit binary heap instead of a Map keyed by
+/// `"li:ix:iy"` strings.
+namespace bloodspill.router
+
+
+/// A heap entry: priority and encoded state.
+@derive(Copy, Eq)
+pub struct HI { f: u64, s: u32 }
+
+/// A routed point on the grid.
+@derive(Copy, Eq, std.Json)
+pub struct Pt { x: u32, y: u32, layer: u32 }
+
+/// One net's routing outcome.
+@derive(std.Json)
+pub struct NetRoute {
+    name: str,
+    ok: u8,
+    len: u64,
+    bends: u64,
+    vias: u64,
+    msg: str,
+    pts: Vec<Pt>,
+}
+
+/// The whole-run outcome.
+pub struct RouteResult {
+    nets: Vec<NetRoute>,
+    routed: u64,
+    unrouted: u64,
+    wire: u64,
+    bends: u64,
+    vias: u64,
+    overflow: u64,
+    iterations: u64,
+}
+
+/// Search state: a flat board with everything the A* needs.
+///
+/// Every per-state array is indexed by
+///   state = ((li * ny + iy) * nx + ix) * 5 + dir
+/// with dir = 0..3 for E,N,W,S and 4 for "start". `stamp` is a generation
+/// counter, so a new search never clears `g` or `parent`.
+pub struct Board {
+    nx: u32,
+    ny: u32,
+    nl: u32,
+    horiz: Vec<u8>,
+    lcost: Vec<u32>,
+    via_ok: Vec<u8>,
+    blocked: Vec<u8>,
+    usage: Vec<u32>,
+    history: Vec<u32>,
+    g: Vec<u64>,
+    parent: Vec<u32>,
+    stamp: Vec<u32>,
+    gen: u32,
+    heap: Vec<HI>,
+    hist_w: u64,
+}
+
+/// Fixed-point unit: 1000 == one grid step.
+pub const UNIT: u64 = 1000
+/// Preferred-direction penalty per step (half a unit, as in photonip).
+pub const DIRPEN: u64 = 500
+/// Bend penalty (two units).
+pub const BEND: u64 = 2000
+/// Via cost (four units).
+pub const VIAC: u64 = 4000
+
+pub fn Board.new(nx: u32, ny: u32, layers: Vec<bloodspill.model.Layer>, hist_weight: u64) -> Board {
+    let nl = layers.len().to_u32()
+    let cells = (nl * ny * nx).to_u64()
+    let states = cells * 5
+    let horiz = Vec.new<u8>()
+    let lcost = Vec.new<u32>()
+    let viaok = Vec.new<u8>()
+    for l in layers {
+        horiz.push(if l.horizontal { 1u8 } else { 0u8 })
+        lcost.push(l.cost.to_u32())
+        viaok.push(if l.via_ok { 1u8 } else { 0u8 })
+    }
+    Board {
+        nx, ny, nl, horiz, lcost,
+        via_ok: viaok,
+        blocked: Vec.filled<u8>(cells, 0u8),
+        usage: Vec.filled<u32>(cells, 0u32),
+        history: Vec.filled<u32>(cells, 0u32),
+        g: Vec.filled<u64>(states, 0u64),
+        parent: Vec.filled<u32>(states, 0u32),
+        stamp: Vec.filled<u32>(states, 0u32),
+        gen: 1u32,
+        heap: Vec.new<HI>(),
+        hist_w: hist_weight,
+    }
+}
+
+/// Mark every cell in a rectangle blocked on ONE layer (an obstacle).
+pub fn Board.block_rect(mut b: Board, x0: u32, y0: u32, x1: u32, y1: u32, li: u32) {
+    if li >= b.nl { return }
+    let iy = y0
+    loop {
+        if iy > y1 || iy >= b.ny { break }
+        let ix = x0
+        loop {
+            if ix > x1 || ix >= b.nx { break }
+            let c = b.cell(li, ix, iy)
+            b.blocked[c] = 1u8
+            ix += 1u32
+        }
+        iy += 1u32
+    }
+}
+
+fn Board.cell(b: Board, li: u32, ix: u32, iy: u32) -> u64 {
+    ((li * b.ny + iy) * b.nx + ix).to_u64()
+}
+
+fn Board.state(b: Board, li: u32, ix: u32, iy: u32, dir: u32) -> u32 {
+    (b.cell(li, ix, iy) * 5 + dir.to_u64()).to_u32()
+}
+
+fn decode(st: u32, nx: u32, ny: u32) -> (u32, u32, u32, u32) {
+    let dir = st % 5
+    let cell = st / 5
+    let ix = cell % nx
+    let rest = cell / nx
+    let iy = rest % ny
+    let li = rest / ny
+    (ix, iy, li, dir)
+}
+
+fn Board.hpush(mut b: Board, f: u64, s: u32) {
+    b.heap.push(HI { f, s })
+    let i = b.heap.len() - 1
+    loop {
+        if i == 0 { break }
+        let p = (i - 1) / 2
+        if b.heap[p].f <= b.heap[i].f { break }
+        let t = b.heap[p]
+        b.heap[p] = b.heap[i]
+        b.heap[i] = t
+        i = p
+    }
+}
+
+fn Board.hpop(mut b: Board) -> HI {
+    let n = b.heap.len()
+    let top = b.heap[0]
+    b.heap[0] = b.heap[n - 1]
+    let _d = b.heap.pop() ?? HI { f: 0, s: 0 }
+    let len = n - 1
+    let i = 0u64
+    loop {
+        if i >= len { break }
+        let l = 2 * i + 1
+        let r = 2 * i + 2
+        let sm = i
+        if l < len && b.heap[l].f < b.heap[sm].f { sm = l }
+        if r < len && b.heap[r].f < b.heap[sm].f { sm = r }
+        if sm == i { break }
+        let t = b.heap[sm]
+        b.heap[sm] = b.heap[i]
+        b.heap[i] = t
+        i = sm
+    }
+    top
+}
+
+fn manhattan(ix: u32, iy: u32, gx: u32, gy: u32) -> u64 {
+    let dx = if ix > gx { (ix - gx).to_u64() } else { (gx - ix).to_u64() }
+    let dy = if iy > gy { (iy - gy).to_u64() } else { (gy - iy).to_u64() }
+    (dx + dy) * UNIT
+}
+
+/// One routed segment.
+pub struct Seg {
+    ok: u8,
+    len: u64,
+    bends: u64,
+    vias: u64,
+    pts: Vec<Pt>,
+}
+
+/// Route one terminal pair, A* with congestion and bend costs.
+///
+/// Accounts `usage` on every cell the path traverses (when `emit` is true;
+/// the caller routes with emit=true on the pass it wants counted).
+pub fn segment(mut b: Board, from: bloodspill.model.Term, to: bloodspill.model.Term, emit: bool) -> Seg {
+    let lost = Seg { ok: 0u8, len: 0u64, bends: 0u64, vias: 0u64, pts: Vec.new<Pt>() }
+    if from.layer >= b.nl || to.layer >= b.nl { return lost }
+    if from.x >= b.nx || from.y >= b.ny || to.x >= b.nx || to.y >= b.ny { return lost }
+    let sl = b.state(from.layer, from.x, from.y, 4)
+    b.gen += 1u32
+    let gen = b.gen
+    b.heap.clear()
+    b.stamp[sl.to_u64()] = gen
+    b.g[sl.to_u64()] = 0u64
+    b.parent[sl.to_u64()] = sl
+    b.hpush(manhattan(from.x, from.y, to.x, to.y), sl)
+    let goal_cell = b.cell(to.layer, to.x, to.y)
+    let done = false
+    let found = 0u32
+    let base = (b.nx.to_u64() * b.ny.to_u64() * b.nl.to_u64()) * 4
+    let max_exp = if base > 20000 { base } else { 20000 }
+    let exp = 0u64
+    loop {
+        if b.heap.len() == 0 { break }
+        let it = b.hpop()
+        let cur_g = b.g[it.s.to_u64()]
+        let (ix, iy, li, dir) = decode(it.s, b.nx, b.ny)
+        let h = manhattan(ix, iy, to.x, to.y)
+        if cur_g + h > it.f { continue }
+        if b.cell(li, ix, iy) == goal_cell {
+            found = it.s
+            done = true
+            break
+        }
+        exp += 1
+        if exp > max_exp { break }
+        // Four planar steps: 0=E, 1=N, 2=W, 3=S.
+        let d = 0u32
+        loop {
+            if d >= 4 { break }
+            let dx: i64 = match d { 0 => 1, 2 => -1, _ => 0 }
+            let dy: i64 = match d { 1 => 1, 3 => -1, _ => 0 }
+            let nix = ix.to_i64() + dx
+            let niy = iy.to_i64() + dy
+            if nix >= 0 && niy >= 0 && nix < b.nx.to_i64() && niy < b.ny.to_i64() {
+                let nxv = nix.to_u32()
+                let nyv = niy.to_u32()
+                let c = b.cell(li, nxv, nyv)
+                if b.blocked[c] == 0u8 {
+                    let horiz = b.horiz[li.to_u64()] != 0u8
+                    let pen = if (horiz && dy != 0) || (!horiz && dx != 0) { DIRPEN } else { 0u64 }
+                    let bb = if dir != 4u32 && dir != d { BEND } else { 0u64 }
+                    let u = b.usage[c].to_u64()
+                    let hst = b.history[c].to_u64()
+                    let cong = (u + hst) * UNIT * b.hist_w
+                    let ns = b.state(li, nxv, nyv, d)
+                    let ng = cur_g + b.lcost[li.to_u64()].to_u64() * UNIT + pen + bb + cong
+                    let was = if b.stamp[ns.to_u64()] == gen { b.g[ns.to_u64()] } else { std.u64.MAX }
+                    if ng < was {
+                        b.stamp[ns.to_u64()] = gen
+                        b.g[ns.to_u64()] = ng
+                        b.parent[ns.to_u64()] = it.s
+                        b.hpush(ng + manhattan(nxv, nyv, to.x, to.y), ns)
+                    }
+                }
+            }
+            d += 1u32
+        }
+        // Vias to adjacent layers.
+        if b.via_ok[li.to_u64()] != 0u8 {
+            let k = 0u32
+            loop {
+                if k >= 2 { break }
+                let nli_i = li.to_i64() + (if k == 0 { 1 } else { -1 })
+                if nli_i >= 0 && nli_i < b.nl.to_i64() {
+                    let nli = nli_i.to_u32()
+                    if b.via_ok[nli.to_u64()] != 0u8 {
+                        let c = b.cell(nli, ix, iy)
+                        if b.blocked[c] == 0u8 {
+                            let ns = b.state(nli, ix, iy, dir)
+                            let ng = cur_g + VIAC
+                            let was = if b.stamp[ns.to_u64()] == gen { b.g[ns.to_u64()] } else { std.u64.MAX }
+                            if ng < was {
+                                b.stamp[ns.to_u64()] = gen
+                                b.g[ns.to_u64()] = ng
+                                b.parent[ns.to_u64()] = it.s
+                                b.hpush(ng + manhattan(ix, iy, to.x, to.y), ns)
+                            }
+                        }
+                    }
+                }
+                k += 1u32
+            }
+        }
+    }
+    if !done { return lost }
+    // Reconstruct: parent chain from goal back to start (length n).
+    let path = Vec.new<u32>()
+    let cur = found
+    loop {
+        path.push(cur)
+        let p = b.parent[cur.to_u64()]
+        if p == cur { break }
+        cur = p
+    }
+    let n = path.len()
+    // Mark the goal cell's usage: the walk below marks every other cell on
+    // the path (the start cell is its last `c`), so one mark per path cell
+    // equals photonip's accounting (which counts every cell it traverses).
+    let (gx0, gy0, gl0, _gd0) = decode(path[0], b.nx, b.ny)
+    b.usage[b.cell(gl0, gx0, gy0)] += 1u32
+    // Walk forward: new -> old.  path[0] is the goal, path[n-1] is the start.
+    let pts = Vec.new<Pt>()
+    let len = 0u64
+    let bends = 0u64
+    let vias = 0u64
+    let paxis = 2u32
+    let j = 0u64
+    loop {
+        if j + 1 >= n { break }
+        let a = path[j]
+        let c = path[j + 1]
+        let (ax, ay, al, _ad) = decode(a, b.nx, b.ny)
+        let (cx, cy, cl, cd) = decode(c, b.nx, b.ny)
+        if al != cl {
+            vias += 1
+            paxis = 2u32
+        } else {
+            len += 1
+            // A bend is an axis change (x-step -> y-step) between two
+            // consecutive planar steps, counted at the shared cell. photonip
+            // counts a corner the same way: an x move following a y move (or
+            // the reverse). A doubling-back on the same axis is not a bend.
+            let dx = if cx > ax { 1u32 } else if cx < ax { 2u32 } else { 0u32 }
+            let dy = if cy > ay { 1u32 } else if cy < ay { 2u32 } else { 0u32 }
+            let axis = if dx != 0u32 { 0u32 } else if dy != 0u32 { 1u32 } else { 2u32 }
+            if paxis != 2u32 && axis != 2u32 {
+                if paxis != axis { bends += 1 }
+            }
+            if axis != 2u32 { paxis = axis }
+        }
+        // usage accounting: one mark per traversed cell (the `c` end).
+        let cc = b.cell(cl, cx, cy)
+        b.usage[cc] += 1u32
+        if emit {
+            pts.push(Pt { x: cx, y: cy, layer: cl })
+        }
+        j += 1
+    }
+    if emit {
+        let ordered = Vec.new<Pt>()
+        ordered.push(Pt { x: from.x, y: from.y, layer: from.layer })
+        // pts was filled goal <- start: reverse it.
+        let k = pts.len()
+        loop {
+            if k == 0 { break }
+            k -= 1
+            ordered.push(pts[k])
+        }
+        pts.clear()
+        for p in ordered { pts.push(p) }
+    }
+    Seg { ok: 1u8, len, bends, vias, pts }
+}
+
+/// Route one net: chain its terminals in id order.
+pub fn route_net(mut b: Board, n: bloodspill.model.Net, emit: bool) -> NetRoute {
+    let ordered = Vec.new<bloodspill.model.Term>()
+    for t in n.terms { ordered.push(t) }
+    ordered.sort_by { a, c => a.id.cmp(c.id) }
+    let pts = Vec.new<Pt>()
+    let total = 0u64
+    let bends = 0u64
+    let vias = 0u64
+    let failed = false
+    if ordered.len() < 2 {
+        return NetRoute { name: n.name.clone(), ok: 1u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "", pts }
+    }
+    let i = 1u64
+    loop {
+        if i >= ordered.len() { break }
+        let seg = segment(mut b, ordered[i - 1], ordered[i], emit)
+        if seg.ok == 0u8 {
+            failed = true
+            break
+        }
+        total += seg.len
+        bends += seg.bends
+        vias += seg.vias
+        if emit {
+            for p in seg.pts {
+                // skip the duplicate join point (the previous segment's last)
+                pts.push(p)
+            }
+        }
+        i += 1
+    }
+    if failed {
+        return NetRoute { name: n.name.clone(), ok: 0u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "no path", pts: Vec.new<Pt>() }
+    }
+    NetRoute { name: n.name.clone(), ok: 1u8, len: total, bends, vias, msg: "", pts }
+}

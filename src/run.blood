@@ -1,0 +1,115 @@
+/// The negotiated-congestion driver: route every net, count over-used cells,
+/// bump history on them, repeat.
+///
+/// Mirrors the outer loop of photonip's `routeGrid`:
+///   * each iteration starts from a clean `usage`;
+///   * nets are routed in sorted name order;
+///   * overflow = number of cells with usage > 1;
+///   * history[cell] += (usage - 1) * weight on over-used cells;
+///   * stop when unrouted == 0 and overflow == 0, or max_iter is reached.
+namespace bloodspill.run
+
+pub fn route_all(p: bloodspill.model.Problem, hist_weight: u64) -> bloodspill.router.RouteResult {
+    // Same grid shape as photonip's buildGridContext:
+    //   nx = max(2, ceil((x1 - x0) / gridUm) + 1)
+    let nx = (p.die_x1 / p.grid_um).to_u32() + 1u32
+    let ny = (p.die_y1 / p.grid_um).to_u32() + 1u32
+    let nx = if nx < 2u32 { 2u32 } else { nx }
+    let ny = if ny < 2u32 { 2u32 } else { ny }
+    let b = bloodspill.router.Board.new(nx, ny, p.layers, hist_weight)
+    match p.blocks {
+        Some(blocks) => {
+            for blk in blocks {
+                let lo = if blk.layer_lo > blk.layer_hi { 0u32 } else { blk.layer_lo }
+                let hi = if blk.layer_lo > blk.layer_hi { b.nl - 1u32 } else { blk.layer_hi }
+                let li = lo
+                loop {
+                    if li > hi || li >= b.nl { break }
+                    bloodspill.router.Board.block_rect(mut b, blk.x0, blk.y0, blk.x1, blk.y1, li)
+                    li += 1u32
+                }
+            }
+        }
+        None => {}
+    }
+    let nets = Vec.new<bloodspill.model.Net>()
+    for n in p.nets { nets.push(n.clone()) }
+    nets.sort_by { a, c => a.name.cmp(c.name) }
+    let max_iter = if p.max_iter > 0 { p.max_iter } else { 1u64 }
+    let it = 0u64
+    let out_nets = Vec.new<bloodspill.router.NetRoute>()
+    let out_routed = 0u64
+    let out_unrouted = 0u64
+    let out_wire = 0u64
+    let out_bends = 0u64
+    let out_vias = 0u64
+    let out_over = 0u64
+    let out_iters = 0u64
+    loop {
+        if it >= max_iter { break }
+        // fresh usage for this iteration
+        let ci = 0u64
+        loop {
+            if ci >= b.usage.len() { break }
+            b.usage[ci] = 0u32
+            ci += 1u64
+        }
+        let res = Vec.new<bloodspill.router.NetRoute>()
+        let routed = 0u64
+        let unrouted = 0u64
+        let wire = 0u64
+        let bends = 0u64
+        let vias = 0u64
+        let ni = 0u64
+        loop {
+            if ni >= nets.len() { break }
+            let r = bloodspill.router.route_net(mut b, nets[ni], true)
+            if r.ok == 1u8 { routed += 1 } else { unrouted += 1 }
+            wire += r.len
+            bends += r.bends
+            vias += r.vias
+            res.push(r)
+            ni += 1u64
+        }
+        // count overflow cells
+        let overflow = 0u64
+        let ui = 0u64
+        loop {
+            if ui >= b.usage.len() { break }
+            if b.usage[ui] > 1u32 {
+                overflow += 1
+            }
+            ui += 1u64
+        }
+        // history bump
+        let hi = 0u64
+        loop {
+            if hi >= b.usage.len() { break }
+            if b.usage[hi] > 1u32 {
+                let extra = (b.usage[hi] - 1u32).to_u64() * hist_weight
+                b.history[hi] = (b.history[hi].to_u64() + extra + if extra > 0u64 { 0u64 } else { 0u64 }).to_u32()
+            }
+            hi += 1u64
+        }
+        out_nets = res
+        out_routed = routed
+        out_unrouted = unrouted
+        out_wire = wire
+        out_bends = bends
+        out_vias = vias
+        out_over = overflow
+        out_iters = it + 1
+        if unrouted == 0 && overflow == 0 { break }
+        it += 1u64
+    }
+    bloodspill.router.RouteResult {
+        nets: out_nets,
+        routed: out_routed,
+        unrouted: out_unrouted,
+        wire: out_wire,
+        bends: out_bends,
+        vias: out_vias,
+        overflow: out_over,
+        iterations: out_iters,
+    }
+}

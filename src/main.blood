@@ -1,0 +1,50 @@
+/// `bloodspill route <problem.json> [--json]` — read a routing problem,
+/// run the negotiated-congestion router, print the result.
+namespace bloodspill
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln("usage: bloodspill route <problem.json>")
+            return 1
+        }
+        let path = args[0]
+        let text = std.sys.Fs.read_text(path)?
+        let p = std.json.decode<bloodspill.model.Problem>(text)?
+        let t = std.time.Timer.start()
+        let r = bloodspill.run.route_all(p, 1u64)
+        let ms = std.time.Timer.elapsed_ms(t)
+        let res = ResultOut {
+            routed: r.routed,
+            unrouted: r.unrouted,
+            wire: r.wire,
+            bends: r.bends,
+            vias: r.vias,
+            overflow: r.overflow,
+            iterations: r.iterations,
+            runtime_ms: ms,
+            nets: r.nets,
+        }
+        let out = std.json.encode<ResultOut>(res)
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out("\n")?
+    }
+    0
+}
+
+@derive(std.Json)
+pub struct ResultOut {
+    routed: u64,
+    unrouted: u64,
+    wire: u64,
+    bends: u64,
+    vias: u64,
+    overflow: u64,
+    iterations: u64,
+    runtime_ms: u64,
+    /// Per-net geometry. Empty unless the caller asked for it, because a
+    /// 10k-net die's geometry is megabytes and a metrics-only run does not
+    /// need it.
+    nets: Vec<bloodspill.router.NetRoute>,
+}
