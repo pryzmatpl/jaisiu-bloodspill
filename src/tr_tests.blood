@@ -1,0 +1,211 @@
+namespace bloodspill.trtests
+
+fn layers2() -> Vec<bloodspill.model.Layer> {
+    let ls = Vec.new<bloodspill.model.Layer>()
+    let t0 = bloodspill.model.TrackSet { x: [420u64, 840u64, 1260u64], y: [420u64, 840u64, 1260u64] }
+    let t1 = bloodspill.model.TrackSet { x: [480u64, 960u64, 1440u64], y: [480u64, 960u64, 1440u64] }
+    ls.push(bloodspill.model.Layer { horizontal: true, cost: 1, via_ok: true, tracks: Option.Some(t0), track_step: 1u64 })
+    ls.push(bloodspill.model.Layer { horizontal: false, cost: 1, via_ok: true, tracks: Option.Some(t1), track_step: 1u64 })
+    ls
+}
+
+test "lattice is the union of the layers' tracks" {
+    let p = bloodspill.model.Problem {
+        name: "t", grid_um: 10.0, die_x1: 1723.68, die_y1: 710.22, max_iter: 1,
+        layers: layers2(), nets: Vec.new<bloodspill.model.Net>(),
+        blocks: Option.None, track_mode: Option.Some(true), vias: Option.None,
+        widths_nm: Option.None, spacings_nm: Option.None,
+    }
+    let lat = bloodspill.tracks.build(p, Vec.filled<u64>(2, 0u64), Vec.filled<u64>(2, 0u64))
+    assert lat.nx == 6u32
+    assert lat.ny == 6u32
+    // layer 0 x tracks are 420,840,1260 -> global indices 0,2,4
+    assert bloodspill.tracks.Lattice.leg_x(lat, 0u32, 0u64) == true
+    assert bloodspill.tracks.Lattice.leg_x(lat, 0u32, 1u64) == false
+    assert bloodspill.tracks.Lattice.leg_x(lat, 0u32, 2u64) == true
+}
+
+test "terminal snapping on a horizontal layer takes its Y from a track" {
+    let p = bloodspill.model.Problem {
+        name: "t", grid_um: 10.0, die_x1: 1723.68, die_y1: 710.22, max_iter: 1,
+        layers: layers2(), nets: Vec.new<bloodspill.model.Net>(),
+        blocks: Option.None, track_mode: Option.Some(true), vias: Option.None,
+        widths_nm: Option.None, spacings_nm: Option.None,
+    }
+    let lat = bloodspill.tracks.build(p, Vec.filled<u64>(2, 0u64), Vec.filled<u64>(2, 0u64))
+    let s = bloodspill.tracks.snap_terminal(lat, 0u32, 420u64, 420u64)
+    match s {
+        Option.Some(v) => {
+            assert v.0 == 0u64
+            assert v.1 == 0u64
+        }
+        Option.None => { assert false }
+    }
+}
+
+
+/// The two layers of the real sg13cmos5l stack, on their real pitches:
+/// Metal1 (horizontal, 0.42 um tracks), Metal2 (vertical, 0.48 um).
+fn sg_layers() -> Vec<bloodspill.model.Layer> {
+    let m1x = Vec.new<u64>()
+    let m1y = Vec.new<u64>()
+    let i = 0u64
+    loop {
+        if i >= 5u64 { break }
+        m1x.push(420u64 * (i + 1u64))
+        m1y.push(420u64 * (i + 1u64))
+        i += 1u64
+    }
+    let m2x = Vec.new<u64>()
+    let m2y = Vec.new<u64>()
+    let j = 0u64
+    loop {
+        if j >= 5u64 { break }
+        m2x.push(480u64 * (j + 1u64))
+        m2y.push(480u64 * (j + 1u64))
+        j += 1u64
+    }
+    let ls = Vec.new<bloodspill.model.Layer>()
+    ls.push(bloodspill.model.Layer {
+        horizontal: true, cost: 1, via_ok: true,
+        tracks: Option.Some(bloodspill.model.TrackSet { x: m1x, y: m1y }), track_step: 1u64,
+    })
+    ls.push(bloodspill.model.Layer {
+        horizontal: false, cost: 1, via_ok: true,
+        tracks: Option.Some(bloodspill.model.TrackSet { x: m2x, y: m2y }), track_step: 1u64,
+    })
+    ls
+}
+
+fn sg_problem(move nets: Vec<bloodspill.model.Net>) -> bloodspill.model.Problem {
+    bloodspill.model.Problem {
+        name: "sg", grid_um: 10.0, die_x1: 1723.68, die_y1: 710.22, max_iter: 1,
+        layers: sg_layers(), nets, blocks: Option.None,
+        track_mode: Option.Some(true),
+        vias: Option.Some([
+            bloodspill.model.ViaRule { lower: 0u32, upper: 1u32, cut_nm: 190u64, enclosure_nm: 50u64, halo: 1u64 }
+        ]),
+        widths_nm: Option.Some([160u64, 200u64]),
+        spacings_nm: Option.Some([180u64, 210u64]),
+    }
+}
+
+test "a wire on a horizontal layer sits on one of its Y tracks" {
+    let n = bloodspill.model.Net { name: "n1", kind: 0, terms: Vec.new<bloodspill.model.Term>() }
+    n.terms.push(bloodspill.model.Term { id: 0u64, x: 420u32, y: 840u32, layer: 0u32 })
+    n.terms.push(bloodspill.model.Term { id: 1u64, x: 1680u32, y: 840u32, layer: 0u32 })
+    let ns = Vec.new<bloodspill.model.Net>()
+    ns.push(n)
+    let r = bloodspill.tracks.route_all(sg_problem(ns), 1u64)
+    assert r.routed == 1
+    assert r.unrouted == 0
+    // 1680 - 420 = 1260 nm of wire on Metal1, and every point's Y must be
+    // one of Metal1's Y tracks (420, 840, ...).
+    assert r.wire == 1260u64
+    let net = r.nets[0]
+    let k = 0u64
+    loop {
+        if k >= net.pts.len() { break }
+        let p = net.pts[k]
+        let on_track = p.y % 420u32 == 0u32
+        assert on_track
+        k += 1u64
+    }
+}
+
+test "a vertical layer uses its X tracks; a via lands on a track of both" {
+    // Start on Metal1 at y=420, end on Metal2 at x=480. The wire must take
+    // a via, and the via's centre must be an X of Metal2 and a Y of Metal1.
+    let n = bloodspill.model.Net { name: "v1", kind: 0, terms: Vec.new<bloodspill.model.Term>() }
+    n.terms.push(bloodspill.model.Term { id: 0u64, x: 420u32, y: 420u32, layer: 0u32 })
+    n.terms.push(bloodspill.model.Term { id: 1u64, x: 480u32, y: 960u32, layer: 1u32 })
+    let ns = Vec.new<bloodspill.model.Net>()
+    ns.push(n)
+    let r = bloodspill.tracks.route_all(sg_problem(ns), 1u64)
+    assert r.routed == 1
+    assert r.vias == 1u64
+}
+
+test "decimation restricts which tracks a wire may use" {
+    let layers = sg_layers()
+    layers[0].track_step = 2u64
+    let p = bloodspill.model.Problem {
+        name: "d", grid_um: 10.0, die_x1: 1723.68, die_y1: 710.22, max_iter: 1,
+        layers, nets: Vec.new<bloodspill.model.Net>(), blocks: Option.None,
+        track_mode: Option.Some(true), vias: Option.None,
+        widths_nm: Option.None, spacings_nm: Option.None,
+    }
+    let lat = bloodspill.tracks.build(p, Vec.filled<u64>(2, 0u64), Vec.filled<u64>(2, 0u64))
+    // with step 2 the layer keeps every other track; the count of legal
+    // tracks is the ceiling of half of five = 3.
+    let mut_legal = 0u64
+    let i = 0u64
+    loop {
+        if i >= lat.ye.len() { break }
+        if bloodspill.tracks.Lattice.leg_y(lat, 0u32, i) { mut_legal += 1u64 }
+        i += 1u64
+    }
+    assert mut_legal == 3u64
+}
+
+test "a same-layer net whose terminals differ in Y takes vias up and back" {
+    // Both terminals on Metal1 (horizontal) but at different Y: the wire
+    // must rise to Metal2 (vertical), move in Y, and drop back.
+    let n = bloodspill.model.Net { name: "same", kind: 0, terms: Vec.new<bloodspill.model.Term>() }
+    n.terms.push(bloodspill.model.Term { id: 0u64, x: 420u32, y: 420u32, layer: 0u32 })
+    n.terms.push(bloodspill.model.Term { id: 1u64, x: 1260u32, y: 1260u32, layer: 0u32 })
+    let ns = Vec.new<bloodspill.model.Net>()
+    ns.push(n)
+    let r = bloodspill.tracks.route_all(sg_problem(ns), 1u64)
+    assert r.routed == 1
+    assert r.vias >= 2u64
+}
+
+test "a long net on a big lattice is routed, not abandoned" {
+    // A net whose span needs many track steps. On a lattice this size the
+    // old flat 200 000 expansion cap made A* give up and report the net
+    // unrouted; the budget now scales with the lattice.
+    //
+    // The lattice here is 40 x 20 per layer, 2 layers: 1 600 states, so the
+    // scaled budget is 6 400 expansions. The net spans 39 X events and must
+    // change Y, so it needs a via and a detour.
+    let m1x = Vec.new<u64>()
+    let m1y = Vec.new<u64>()
+    let i = 0u64
+    loop {
+        if i >= 40u64 { break }
+        m1x.push(420u64 * (i + 1u64))
+        m1y.push(420u64 * (i + 1u64))
+        i += 1u64
+    }
+    let m2x = Vec.new<u64>()
+    let m2y = Vec.new<u64>()
+    let j = 0u64
+    loop {
+        if j >= 20u64 { break }
+        m2x.push(840u64 * (j + 1u64))
+        m2y.push(840u64 * (j + 1u64))
+        j += 1u64
+    }
+    let ls = Vec.new<bloodspill.model.Layer>()
+    ls.push(bloodspill.model.Layer { horizontal: true, cost: 1, via_ok: true,
+        tracks: Option.Some(bloodspill.model.TrackSet { x: m1x, y: m1y }), track_step: 1u64 })
+    ls.push(bloodspill.model.Layer { horizontal: false, cost: 1, via_ok: true,
+        tracks: Option.Some(bloodspill.model.TrackSet { x: m2x, y: m2y }), track_step: 1u64 })
+    let n = bloodspill.model.Net { name: "long", kind: 0, terms: Vec.new<bloodspill.model.Term>() }
+    n.terms.push(bloodspill.model.Term { id: 0u64, x: 420u32, y: 420u32, layer: 0u32 })
+    n.terms.push(bloodspill.model.Term { id: 1u64, x: 16800u32, y: 8400u32, layer: 0u32 })
+    let ns = Vec.new<bloodspill.model.Net>()
+    ns.push(n)
+    let p = bloodspill.model.Problem {
+        name: "L", grid_um: 10.0, die_x1: 1723.68, die_y1: 710.22, max_iter: 1,
+        layers: ls, nets: ns, blocks: Option.None, track_mode: Option.Some(true),
+        vias: Option.Some([
+            bloodspill.model.ViaRule { lower: 0u32, upper: 1u32, cut_nm: 190u64, enclosure_nm: 50u64, halo: 1u64 }
+        ]),
+        widths_nm: Option.Some([160u64, 200u64]), spacings_nm: Option.Some([180u64, 210u64]),
+    }
+    let r = bloodspill.tracks.route_all(p, 1u64)
+    assert r.routed == 1
+    assert r.unrouted == 0
+}

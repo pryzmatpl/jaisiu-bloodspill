@@ -1,0 +1,33 @@
+{
+  "design": "p0_0",
+  "die": {
+    "x0": 0,
+    "y0": 0,
+    "x1": 2720,
+    "y1": 2600
+  },
+  "gridUm": 10,
+  "maxIterations": 3,
+  "instances": 315364,
+  "defNets": 10038,
+  "routedNets": 4511,
+  "terminals": 9022,
+  "skippedSinglePin": 5527,
+  "blood": {
+    "routed": 4511,
+    "unrouted": 0,
+    "wire": 6234,
+    "wireUm": 62340,
+    "bends": 1263,
+    "vias": 7678,
+    "overflow": 3284,
+    "iterations": 3,
+    "ms": 566
+  },
+  "ts": {
+    "skipped": true,
+    "reason": "skipped or timed out",
+    "budgetMs": 600000
+  },
+  "speedup": null
+}

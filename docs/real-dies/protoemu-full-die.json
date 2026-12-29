@@ -1,0 +1,42 @@
+{
+  "design": "photonip.granit.pe8",
+  "kind": "wiring-full-die",
+  "die": {
+    "x0": 0,
+    "y0": 0,
+    "x1": 2810,
+    "y1": 2810
+  },
+  "gridUm": 10,
+  "layers": 7,
+  "nets": 44,
+  "blood": {
+    "routed": 44,
+    "unrouted": 0,
+    "wire": 5937,
+    "wireUm": 59370,
+    "bends": 39,
+    "vias": 90,
+    "overflow": 45,
+    "iterations": 3,
+    "ms": 1910
+  },
+  "verified": {
+    "problem": "photonip.granit.pe8",
+    "grid": "282x282",
+    "layers": 7,
+    "nets": 44,
+    "routed": 44,
+    "unrouted": 0,
+    "geomRouted": 44,
+    "geomUnrouted": 0,
+    "checkedNets": 44,
+    "checkedSteps": 5937,
+    "terminalMisses": 0,
+    "illegalSteps": 0,
+    "blockedHits": 0,
+    "overlapCells": 45,
+    "countsMatch": true,
+    "ok": true
+  }
+}

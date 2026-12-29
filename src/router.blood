@@ -344,14 +344,17 @@ pub fn segment(mut b: Board, from: bloodspill.model.Term, to: bloodspill.model.T
         j += 1
     }
     if emit {
+        // path runs GOAL -> START (path[0] = goal, path[n-1] = start). The
+        // emitted chain must run FROM the caller's start terminal TO its
+        // goal, so walk the path backwards and skip any point already
+        // emitted at the join.
         let ordered = Vec.new<Pt>()
-        ordered.push(Pt { x: from.x, y: from.y, layer: from.layer })
-        // pts was filled goal <- start: reverse it.
-        let k = pts.len()
+        let k = n
         loop {
             if k == 0 { break }
             k -= 1
-            ordered.push(pts[k])
+            let (px, py, pl, _pd) = decode(path[k], b.nx, b.ny)
+            ordered.push(Pt { x: px, y: py, layer: pl })
         }
         pts.clear()
         for p in ordered { pts.push(p) }

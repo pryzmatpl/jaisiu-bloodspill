@@ -1,0 +1,261 @@
+{
+  "design": "tt_um_jane_street",
+  "kind": "real-def-placed",
+  "pdk": "ihp-sg13cmos5l",
+  "die": {
+    "x0": 0,
+    "y0": 0,
+    "x1": 1724.16,
+    "y1": 710.64
+  },
+  "instances": 86389,
+  "defNets": 43868,
+  "routedNets": 43827,
+  "terminals": 87654,
+  "modes": {
+    "uniform-grid-10um": {
+      "routed": 43827,
+      "unrouted": 0,
+      "wire": 100466,
+      "wireUm": 1004660,
+      "bends": 15677,
+      "vias": 135822,
+      "overflow": 52603,
+      "iterations": 3,
+      "ms": 14940,
+      "mode": "grid",
+      "verified": {
+        "problem": "tt_um_jane_street",
+        "grid": "174x73",
+        "layers": 7,
+        "nets": 43827,
+        "routed": 43827,
+        "unrouted": 0,
+        "geomRouted": 43827,
+        "geomUnrouted": 0,
+        "checkedNets": 43827,
+        "checkedSteps": 100466,
+        "terminalMisses": 0,
+        "illegalSteps": 0,
+        "blockedHits": 0,
+        "overlapCells": 52603,
+        "countsMatch": true,
+        "ok": true
+      }
+    },
+    "track-dec2": {
+      "routed": 42205,
+      "unrouted": 1622,
+      "wire": 801115360,
+      "wireUm": 8011153600,
+      "bends": 0,
+      "vias": 234248,
+      "overflow": 2589,
+      "iterations": 1,
+      "ms": 162414,
+      "mode": "track",
+      "trackStepPerLayer": [
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "tracksPerLayer": [
+        [
+          2052,
+          846
+        ],
+        [
+          1796,
+          740
+        ],
+        [
+          2052,
+          846
+        ],
+        [
+          1796,
+          740
+        ],
+        [
+          378,
+          156
+        ]
+      ],
+      "verified": {
+        "problem": "tt_um_jane_street",
+        "mode": "track",
+        "layers": 5,
+        "nets": 43827,
+        "routed": 42205,
+        "unrouted": 1622,
+        "geomRouted": 42205,
+        "checkedNets": 42205,
+        "checkedPoints": 2240260,
+        "trackViolations": 0,
+        "illegalSteps": 0,
+        "viaViolations": 0,
+        "terminalMisses": 0,
+        "spacingViolations": 0,
+        "countsMatch": true,
+        "snapNm": {
+          "max": 840,
+          "median": 420,
+          "count": 84410
+        },
+        "ok": true
+      },
+      "pinReach": {
+        "checkedPins": 84410,
+        "touched": 38333,
+        "missed": 46077,
+        "missRate": 0.54587,
+        "gapUm": {
+          "median": 0.289,
+          "p90": 0.63,
+          "p99": 0.7447,
+          "max": 0.969
+        },
+        "ok": false
+      },
+      "pinReachNote": "verify-track.mjs passes (the route reaches each terminal's SNAPPED position); verify-pin-reach.mjs FAILS (the wire does not physically overlap the PIN RECTANGLE). Both are true: the snap distance on this decimation exceeds the pin's half-height."
+    },
+    "track-dec4": {
+      "routed": 43550,
+      "unrouted": 277,
+      "wire": 965574180,
+      "wireUm": 9655741800,
+      "bends": 56808,
+      "vias": 151754,
+      "overflow": 648,
+      "iterations": 1,
+      "ms": 33051,
+      "mode": "track",
+      "trackStepPerLayer": [
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "tracksPerLayer": [
+        [
+          1026,
+          423
+        ],
+        [
+          898,
+          370
+        ],
+        [
+          1026,
+          423
+        ],
+        [
+          898,
+          370
+        ],
+        [
+          189,
+          78
+        ]
+      ],
+      "verified": {
+        "problem": "tt_um_jane_street",
+        "mode": "track",
+        "layers": 5,
+        "nets": 43827,
+        "routed": 43550,
+        "unrouted": 277,
+        "geomRouted": 43550,
+        "checkedNets": 43550,
+        "checkedPoints": 1378764,
+        "trackViolations": 0,
+        "illegalSteps": 0,
+        "viaViolations": 0,
+        "terminalMisses": 0,
+        "spacingViolations": 0,
+        "countsMatch": true,
+        "snapNm": {
+          "max": 3360,
+          "median": 1680,
+          "count": 87100
+        },
+        "ok": true
+      },
+      "bendsNote": "the router's bend counter now matches an independent recount of the emitted geometry (56 808); it read 0 before the fix because the axis was reset at every via",
+      "pinReach": {
+        "checkedPins": 87100,
+        "touched": 8246,
+        "missed": 78854,
+        "missRate": 0.90533,
+        "gapUm": {
+          "median": 1.5344,
+          "p90": 2.7504,
+          "p99": 3.3313,
+          "max": null
+        },
+        "ok": false
+      },
+      "pinReachNote": "verify-track.mjs passes (the route reaches each terminal's SNAPPED position); verify-pin-reach.mjs FAILS (the wire does not physically overlap the PIN RECTANGLE). Both are true: the snap distance on this decimation exceeds the pin's half-height."
+    },
+    "track-dec1": {
+      "routed": 38057,
+      "unrouted": 5770,
+      "wire": 640155360,
+      "wireUm": 640155.36,
+      "bends": 117276,
+      "vias": 251466,
+      "overflow": 10059,
+      "iterations": 1,
+      "ms": 648241,
+      "mode": "track",
+      "trackStepPerLayer": [
+        1,
+        1,
+        1,
+        1,
+        2
+      ],
+      "verified": {
+        "problem": "tt_um_jane_street",
+        "mode": "track",
+        "layers": 5,
+        "nets": 43827,
+        "routed": 38057,
+        "unrouted": 5770,
+        "geomRouted": 38057,
+        "checkedNets": 38057,
+        "checkedPoints": 3096887,
+        "trackViolations": 0,
+        "illegalSteps": 0,
+        "viaViolations": 0,
+        "terminalMisses": 0,
+        "spacingViolations": 0,
+        "countsMatch": true,
+        "snapNm": {
+          "max": 208,
+          "median": 100,
+          "count": 76114
+        },
+        "ok": true
+      },
+      "pinReach": {
+        "checkedPins": 76114,
+        "touched": 76114,
+        "missed": 0,
+        "missRate": 0.0,
+        "gapUm": {
+          "median": 0,
+          "p90": 0,
+          "p99": 0,
+          "max": 0
+        },
+        "ok": true
+      },
+      "pinReachNote": "verify-track.mjs passes AND verify-pin-reach.mjs passes: every one of the 76 114 routed pins is PHYSICALLY touched by the wire band. This is the mode that reaches the pins \u2014 see the decimated modes above, which pass the track verifier and fail the pin-reach verifier."
+    }
+  },
+  "note": "Two modes measured on the SAME placed DEF and the SAME PDK: the legacy uniform box grid (10 um), and TRACK MODE on the PDK's real tracks. Each is verified by an independent verifier that re-derives the claims from the problem JSON and the route geometry. Track mode is legal ON THE PDK'S TRACKS with the PDK's own width/spacing/via rules; it is not a DRC-clean metal until a foundry deck says so. PIN REACH is a separate claim from track legality and is verified separately: `harness/verify-pin-reach.mjs` rebuilds every terminal's PIN RECTANGLE from the LEF, the placement and the orientation, and checks that the route's wire BAND (the layer's own metal width) physically overlaps it. It checks only the chain's END segments, so a route that merely passes over a pin does not score a touch. On this DEF (43 827 nets, 87 654 pins) the DECIMATED track modes MISS most pins: dec2 54.6% missed (median gap 0.289 um), dec4 90.5% missed (median 1.534 um). The cause is mechanical: the decimated lattice's nearest legal track is a median of 840 nm (dec2) or 1680 nm (dec4) from the pin centre, while a Metal1 pin's half-height is a median of 335 nm \u2014 so the wire's centre-line lands outside the pin shape. The verifier is negative-controlled: shifting every routed point by 5 um makes it report 80 536 of 80 600 misses at a median gap of 4.77 um. THE FULL-TRACK MODE IS THE ONE THAT REACHES THE PINS. track-dec1 (every track, no decimation except TopMetal1's floor of 2) routes 38 057 of 43 827 nets in 648 s and passes BOTH verifiers: 0 track violations, 0 via violations, 0 spacing violations, 0 terminal misses, and 76 114 of 76 114 pins physically touched. The decimated modes route MORE nets because a coarser lattice is easier to satisfy, and they pass the track verifier while MISSING most pins \u2014 so net count and pin reach are two different axes, and only the second one says the route is metal."
+}

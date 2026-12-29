@@ -1,0 +1,42 @@
+{
+  "design": "photonip.int8npu",
+  "kind": "wiring-full-die",
+  "die": {
+    "x0": 0,
+    "y0": 0,
+    "x1": 16160,
+    "y1": 6680
+  },
+  "gridUm": 10,
+  "layers": 7,
+  "nets": 61,
+  "blood": {
+    "routed": 61,
+    "unrouted": 0,
+    "wire": 14946,
+    "wireUm": 149460,
+    "bends": 58,
+    "vias": 156,
+    "overflow": 82,
+    "iterations": 3,
+    "ms": 4651
+  },
+  "verified": {
+    "problem": "photonip.int8npu",
+    "grid": "1617x669",
+    "layers": 7,
+    "nets": 61,
+    "routed": 61,
+    "unrouted": 0,
+    "geomRouted": 61,
+    "geomUnrouted": 0,
+    "checkedNets": 61,
+    "checkedSteps": 14946,
+    "terminalMisses": 0,
+    "illegalSteps": 0,
+    "blockedHits": 0,
+    "overlapCells": 82,
+    "countsMatch": true,
+    "ok": true
+  }
+}

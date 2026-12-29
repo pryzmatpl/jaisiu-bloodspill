@@ -6,8 +6,8 @@ fn t(x: u32, y: u32, l: u32, id: u64) -> bloodspill.model.Term {
 
 fn layers2() -> Vec<bloodspill.model.Layer> {
     let ls = Vec.new<bloodspill.model.Layer>()
-    ls.push(bloodspill.model.Layer { horizontal: true, cost: 1, via_ok: true })
-    ls.push(bloodspill.model.Layer { horizontal: false, cost: 1, via_ok: true })
+    ls.push(bloodspill.model.Layer { horizontal: true, cost: 1, via_ok: true, tracks: Option.None, track_step: 1u64 })
+    ls.push(bloodspill.model.Layer { horizontal: false, cost: 1, via_ok: true, tracks: Option.None, track_step: 1u64 })
     ls
 }
 
@@ -21,6 +21,12 @@ fn prob(move nets: Vec<bloodspill.model.Net>) -> bloodspill.model.Problem {
         layers: layers2(),
         nets,
         blocks: Option.None,
+        // The legacy uniform-grid tests. Track mode is off, so the router
+        // path they exercise is unchanged.
+        track_mode: Option.Some(false),
+        vias: Option.None,
+        widths_nm: Option.None,
+        spacings_nm: Option.None,
     }
 }
 

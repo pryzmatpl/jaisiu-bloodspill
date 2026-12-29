@@ -1,5 +1,13 @@
 /// `bloodspill route <problem.json> [--json]` — read a routing problem,
 /// run the negotiated-congestion router, print the result.
+///
+/// The problem's `track_mode` decides which router runs:
+///   * absent or false — the legacy uniform box grid (`bloodspill.run`);
+///   * true            — routing on the PDK's real tracks
+///                       (`bloodspill.tracks`).
+///
+/// The result records which one ran, in the `mode` field, so no report can
+/// claim a track route that the uniform grid produced (or the reverse).
 namespace bloodspill
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -12,8 +20,16 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
         let path = args[0]
         let text = std.sys.Fs.read_text(path)?
         let p = std.json.decode<bloodspill.model.Problem>(text)?
+        let track_on = match p.track_mode {
+            Some(v) => v,
+            None => false,
+        }
         let t = std.time.Timer.start()
-        let r = bloodspill.run.route_all(p, 1u64)
+        let r = if track_on {
+            bloodspill.tracks.route_all(p, 1u64)
+        } else {
+            bloodspill.run.route_all(p, 1u64)
+        }
         let ms = std.time.Timer.elapsed_ms(t)
         let res = ResultOut {
             routed: r.routed,
@@ -24,6 +40,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
             overflow: r.overflow,
             iterations: r.iterations,
             runtime_ms: ms,
+            mode: if track_on { "track" } else { "grid" },
             nets: r.nets,
         }
         let out = std.json.encode<ResultOut>(res)
@@ -43,6 +60,12 @@ pub struct ResultOut {
     overflow: u64,
     iterations: u64,
     runtime_ms: u64,
+    /// Which router ran: "track" or "grid".
+    ///
+    /// `wire` is in NANOMETRES in track mode (physical wire length) and in
+    /// grid steps in grid mode — the `mode` field is what tells a reader
+    /// which unit a number is in.
+    mode: str,
     /// Per-net geometry. Empty unless the caller asked for it, because a
     /// 10k-net die's geometry is megabytes and a metrics-only run does not
     /// need it.

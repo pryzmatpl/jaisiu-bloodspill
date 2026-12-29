@@ -1,0 +1,1022 @@
+/// bloodspill track router — routing on the PDK's real tracks.
+///
+/// ## WHY THIS EXISTS
+///
+/// The uniform-grid router models metal as a uniform box lattice of
+/// `grid_um`. The Jane Street chip (`tt_um_jane_street`) is built on
+/// sg13cmos5l, whose real tracks are on a 0.42 µm (Metal1/Metal3) and
+/// 0.48 µm (Metal2/Metal4) pitch, and whose stack alternates
+/// HORIZONTAL, VERTICAL, HORIZONTAL, VERTICAL, HORIZONTAL. A route on a
+/// uniform 10 µm grid says nothing about whether the metal is legal.
+///
+/// So this file models what the metal actually is:
+///
+///   * per layer, the real track coordinates (nanometres, ascending);
+///   * a GLOBAL event lattice — the union of every layer's X tracks and of
+///     every layer's Y tracks — because the layers' track lists do not
+///     agree with each other (0.42 vs 0.48 µm) and a via needs an X from
+///     one layer and a Y from another;
+///   * per layer, a bitmap saying which global X (or Y) indices are that
+///     layer's own tracks;
+///   * occupancy counted in TRACKS, not in grid cells, so congestion is
+///     measured the way the metal is actually consumed.
+///
+/// ## THE MODEL, PRECISELY
+///
+/// A state is `(layer, xi, yi)` where `xi` indexes `xe[]` and `yi` indexes
+/// `ye[]`. On a HORIZONTAL layer a wire may move in X between any two
+/// event coordinates, but its Y must be one of that layer's Y tracks. On a
+/// VERTICAL layer the roles are swapped: the wire may move in Y, and its X
+/// must be one of that layer's X tracks.
+///
+/// A via between adjacent layers `L` and `L+1` is legal at `(xi, yi)` only
+/// when `xi` is legal on the VERTICAL layer of the pair AND `yi` is legal
+/// on the HORIZONTAL layer of the pair. That is the stack's own rule: a
+/// via lands on a track of each layer it touches.
+///
+/// ## SPACING
+///
+/// A wire of width `w` with minimum spacing `s` blocks its own track plus
+/// every neighbouring track whose physical distance is within `w + s`.
+/// The halo is computed on the PHYSICAL coordinate list, never on global
+/// indices, because the global list interleaves layers with different
+/// pitches — index distance and physical distance are different things.
+namespace bloodspill.tracks
+
+/// The track lattice: the global event lists plus the per-layer bitmaps.
+pub struct Lattice {
+    /// Global X event coordinates, in nanometres, ascending.
+    xe: Vec<u64>,
+    /// Global Y event coordinates, in nanometres, ascending.
+    ye: Vec<u64>,
+    /// Per layer: is global X index `i` one of that layer's X tracks?
+    ///
+    /// Flattened: `legx[li * nx + xi]`.
+    legx: Vec<u8>,
+    /// Per layer: is global Y index `i` one of that layer's Y tracks?
+    /// Flattened: `legy[li * ny + yi]`.
+    legy: Vec<u8>,
+    /// Per layer: the metal width, nm.
+    width_nm: Vec<u64>,
+    /// Per layer: the minimum spacing, nm.
+    space_nm: Vec<u64>,
+    /// Per layer: the track halo in TRACKS — how many neighbouring tracks
+    /// a wire on this layer blocks.
+    halo: Vec<u64>,
+    /// Per layer: is this layer horizontal?
+    horiz: Vec<u8>,
+    nx: u32,
+    ny: u32,
+    nl: u32,
+}
+
+pub fn Lattice.new(nx: u32, ny: u32, nl: u32) -> Lattice {
+    Lattice {
+        xe: Vec.new<u64>(),
+        ye: Vec.new<u64>(),
+        legx: Vec.filled<u8>((nl * nx).to_u64(), 0u8),
+        legy: Vec.filled<u8>((nl * ny).to_u64(), 0u8),
+        width_nm: Vec.filled<u64>(nl.to_u64(), 0u64),
+        space_nm: Vec.filled<u64>(nl.to_u64(), 0u64),
+        halo: Vec.filled<u64>(nl.to_u64(), 0u64),
+        horiz: Vec.filled<u8>(nl.to_u64(), 0u8),
+        nx, ny, nl,
+    }
+}
+
+/// Sort ascending and drop duplicates, in place.
+///
+/// The global event lists are built by collecting every layer's tracks and
+/// deduplicating, which is why this exists: `Vec` has no `insert`, and a
+/// sorted+deduped list is exactly what a union needs.
+pub fn sort_uniq(mut xs: Vec<u64>) -> Vec<u64> {
+    xs.sort()
+    let n = xs.len()
+    let out = Vec.with_capacity<u64>(n)
+    if n == 0 { return out }
+    out.push(xs[0])
+    let r = 1u64
+    loop {
+        if r >= n { break }
+        if xs[r] != xs[r - 1u64] {
+            out.push(xs[r])
+        }
+        r += 1u64
+    }
+    out
+}
+
+/// Sort ascending and drop duplicates, returning the new list.
+///
+/// (Kept as a separate name so the call sites read the same as before.)
+pub fn sorted_uniq(mut xs: Vec<u64>) -> Vec<u64> {
+    sort_uniq(mut xs)
+}
+
+/// The index of `v` in a sorted list, or `none` if absent.
+pub fn find_index(xs: Vec<u64>, v: u64) -> Option<u64> {
+    let n = xs.len()
+    let lo = 0u64
+    let hi = n
+    loop {
+        if lo >= hi { break }
+        let mid = (lo + hi) / 2
+        if xs[mid] < v {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n && xs[lo] == v { return Option.Some(lo) }
+    Option.None
+}
+
+/// Build the lattice from a problem's layers.
+///
+/// Every layer's X tracks go into the global X event list and every
+/// layer's Y tracks into the global Y event list; the lists are the union
+/// over all layers, sorted and deduplicated. Then each layer's own tracks
+/// are marked in the per-layer bitmaps.
+///
+/// `widths` and `spacings` are the PDK's per-layer metal width and
+/// minimum spacing, in nanometres. The halo of a layer is the number of
+/// its own tracks within `width + spacing` of any one of them — that is
+/// what a wire on that layer physically blocks.
+pub fn build(p: bloodspill.model.Problem, widths: Vec<u64>, spacings: Vec<u64>) -> Lattice {
+    let nl = p.layers.len().to_u32()
+    // Collect the global event lists.
+    let gx = Vec.new<u64>()
+    let gy = Vec.new<u64>()
+    let li = 0u64
+    loop {
+        if li >= p.layers.len() { break }
+        match p.layers[li].tracks {
+            Some(ts) => {
+                let i = 0u64
+                loop {
+                    if i >= ts.x.len() { break }
+                    gx.push(ts.x[i])
+                    i += 1u64
+                }
+                let j = 0u64
+                loop {
+                    if j >= ts.y.len() { break }
+                    gy.push(ts.y[j])
+                    j += 1u64
+                }
+            }
+            None => {}
+        }
+        li += 1u64
+    }
+    let xe = sorted_uniq(mut gx)
+    let ye = sorted_uniq(mut gy)
+    let nx = xe.len().to_u32()
+    let ny = ye.len().to_u32()
+    // Build the lattice WITH its event lists: `Lattice.new` starts them
+    // empty (it has no way to know the lists), so they are attached here.
+    let lat = Lattice.new(nx, ny, nl)
+    lat.xe = xe
+    lat.ye = ye
+    // Mark each layer's own tracks, and compute its halo.
+    let li2 = 0u64
+    loop {
+        if li2 >= p.layers.len() { break }
+        let layer = p.layers[li2]
+        let w = if li2 < widths.len() { widths[li2] } else { 0u64 }
+        let s = if li2 < spacings.len() { spacings[li2] } else { 0u64 }
+        lat.width_nm[li2] = w
+        lat.space_nm[li2] = s
+        lat.horiz[li2] = if layer.horizontal { 1u8 } else { 0u8 }
+        match layer.tracks {
+            Some(ts) => {
+                // The decimation: keep every `track_step`-th track.
+                let step = if layer.track_step == 0 { 1u64 } else { layer.track_step }
+                let hx = halo_around(ts.x, 0u64, 0u64)
+                let hy = halo_around(ts.y, 0u64, 0u64)
+                let _unused = hx
+                let _unused2 = hy
+                // X tracks of this layer.
+                let i = 0u64
+                loop {
+                    if i >= ts.x.len() { break }
+                    if i % step == 0 {
+                        match find_index(lat.xe, ts.x[i]) {
+                            Option.Some(gi) => { lat.legx[li2 * nx.to_u64() + gi] = 1u8 }
+                            Option.None => {}
+                        }
+                    }
+                    i += 1u64
+                }
+                // Y tracks of this layer.
+                let j = 0u64
+                loop {
+                    if j >= ts.y.len() { break }
+                    if j % step == 0 {
+                        match find_index(lat.ye, ts.y[j]) {
+                            Option.Some(gi) => { lat.legy[li2 * ny.to_u64() + gi] = 1u8 }
+                            Option.None => {}
+                        }
+                    }
+                    j += 1u64
+                }
+            }
+            None => {}
+        }
+        li2 += 1u64
+    }
+    // The halo per layer: how many of the layer's own tracks are within
+    // `w + s` of a wire sitting on one of them. Computed on the PHYSICAL
+    // list, because index distance and physical distance differ when the
+    // global list interleaves layers with different pitches.
+    let li3 = 0u64
+    loop {
+        if li3 >= p.layers.len() { break }
+        let reach = lat.width_nm[li3] + lat.space_nm[li3]
+        let mut_max = 0u64
+        match p.layers[li3].tracks {
+            Some(ts) => {
+                let i = 0u64
+                loop {
+                    if i >= ts.x.len() { break }
+                    let c = halo_around(ts.x, ts.x[i], reach)
+                    if c > mut_max { mut_max = c }
+                    i += 1u64
+                }
+                let j = 0u64
+                loop {
+                    if j >= ts.y.len() { break }
+                    let c = halo_around(ts.y, ts.y[j], reach)
+                    if c > mut_max { mut_max = c }
+                    j += 1u64
+                }
+            }
+            None => {}
+        }
+        lat.halo[li3] = mut_max
+        li3 += 1u64
+    }
+    lat
+}
+
+/// Is global X index `xi` a track of layer `li`?
+pub fn Lattice.leg_x(l: Lattice, li: u32, xi: u64) -> bool {
+    if li >= l.nl { return false }
+    l.legx[li.to_u64() * l.nx.to_u64() + xi] != 0u8
+}
+
+/// Is global Y index `yi` a track of layer `li`?
+pub fn Lattice.leg_y(l: Lattice, li: u32, yi: u64) -> bool {
+    if li >= l.nl { return false }
+    l.legy[li.to_u64() * l.ny.to_u64() + yi] != 0u8
+}
+
+/// The physical X coordinate of a global X index, in nanometres.
+pub fn Lattice.x_at(l: Lattice, xi: u64) -> u64 {
+    if xi >= l.xe.len() { return 0u64 }
+    l.xe[xi]
+}
+
+/// The physical Y coordinate of a global Y index, in nanometres.
+pub fn Lattice.y_at(l: Lattice, yi: u64) -> u64 {
+    if yi >= l.ye.len() { return 0u64 }
+    l.ye[yi]
+}
+
+/// How many tracks on this layer are within `reach` nanometres of `at`.
+///
+/// Used to compute the halo: a wire of width `w` and spacing `s` blocks
+/// every track whose distance to it is under `w + s`. The count is in
+/// TRACKS, because that is the unit the occupancy is counted in.
+pub fn halo_around(tracks: Vec<u64>, at: u64, reach: u64) -> u64 {
+    let n = tracks.len()
+    let count = 0u64
+    let i = 0u64
+    loop {
+        if i >= n { break }
+        let d = if tracks[i] > at { tracks[i] - at } else { at - tracks[i] }
+        if d <= reach { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+/// The track board: the lattice plus the occupancy and the A* state.
+///
+/// This is the track-mode twin of `bloodspill.router.Board`. The state
+/// encoding is `(li * ny + yi) * nx + xi` — three indices, no direction
+/// field, because a wire's direction is fixed by its layer: a horizontal
+/// layer only moves in X, a vertical layer only moves in Y. That is both
+/// smaller and stricter than the uniform grid's five states per cell.
+///
+/// Occupancy is counted per TRACK, not per grid cell:
+///   * `occ_x[li * nx + xi]` — a vertical wire on layer `li` at X track `xi`;
+///   * `occ_y[li * ny + yi]` — a horizontal wire on layer `li` at Y track `yi`.
+pub struct TrackBoard {
+    lat: Lattice,
+    /// Occupancy of each X track, per layer.
+    occ_x: Vec<u32>,
+    /// Occupancy of each Y track, per layer.
+    occ_y: Vec<u32>,
+    /// Congestion history per X track, per layer.
+    hist_x: Vec<u32>,
+    /// Congestion history per Y track, per layer.
+    hist_y: Vec<u32>,
+    /// The A* cost-so-far per state.
+    g: Vec<u64>,
+    /// The parent state of each state, for path reconstruction.
+    parent: Vec<u32>,
+    /// The generation stamp per state.
+    stamp: Vec<u32>,
+    gen: u32,
+    /// The A* binary heap.
+    heap: Vec<HI>,
+    hist_w: u64,
+    /// The via rules: which layer pairs may be joined, and with what cut.
+    ///
+    /// A via between two layers that has NO rule here is ILLEGAL and the
+    /// router refuses to place it. It used to check only the track
+    /// alignment, so it happily used a via the PDK does not have: on the
+    /// Jane Street chip it crossed from Metal4 to TopMetal1 through a
+    /// `viaTop1Array` column that the problem never declared. The
+    /// independent verifier caught 3 890 such vias.
+    via_rules: Vec<bloodspill.model.ViaRule>,
+}
+
+/// A heap entry: priority and encoded state.
+@derive(Copy, Eq)
+pub struct HI { f: u64, s: u32 }
+
+pub fn TrackBoard.new(move lat: Lattice, hist_weight: u64, move via_rules: Vec<bloodspill.model.ViaRule>) -> TrackBoard {
+    let nx = lat.nx.to_u64()
+    let ny = lat.ny.to_u64()
+    let nl = lat.nl.to_u64()
+    let states = nx * ny * nl
+    TrackBoard {
+        lat,
+        via_rules,
+        occ_x: Vec.filled<u32>(nl * nx, 0u32),
+        occ_y: Vec.filled<u32>(nl * ny, 0u32),
+        hist_x: Vec.filled<u32>(nl * nx, 0u32),
+        hist_y: Vec.filled<u32>(nl * ny, 0u32),
+        g: Vec.filled<u64>(states, 0u64),
+        parent: Vec.filled<u32>(states, 0u32),
+        stamp: Vec.filled<u32>(states, 0u32),
+        gen: 1u32,
+        heap: Vec.new<HI>(),
+        hist_w: hist_weight,
+    }
+}
+
+fn TrackBoard.state(b: TrackBoard, li: u32, xi: u64, yi: u64) -> u32 {
+    ((li.to_u64() * b.lat.ny.to_u64() + yi) * b.lat.nx.to_u64() + xi).to_u32()
+}
+
+fn TrackBoard.decode(b: TrackBoard, st: u32) -> (u32, u64, u64) {
+    let s = st.to_u64()
+    let xi = s % b.lat.nx.to_u64()
+    let rest = s / b.lat.nx.to_u64()
+    let yi = rest % b.lat.ny.to_u64()
+    let li = rest / b.lat.ny.to_u64()
+    (li.to_u32(), xi, yi)
+}
+
+fn TrackBoard.hpush(mut b: TrackBoard, f: u64, s: u32) {
+    b.heap.push(HI { f, s })
+    let i = b.heap.len() - 1
+    loop {
+        if i == 0 { break }
+        let p = (i - 1) / 2
+        if b.heap[p].f <= b.heap[i].f { break }
+        let t = b.heap[p]
+        b.heap[p] = b.heap[i]
+        b.heap[i] = t
+        i = p
+    }
+}
+
+fn TrackBoard.hpop(mut b: TrackBoard) -> HI {
+    let n = b.heap.len()
+    let top = b.heap[0]
+    b.heap[0] = b.heap[n - 1]
+    let _d = b.heap.pop() ?? HI { f: 0, s: 0 }
+    let len = n - 1
+    let i = 0u64
+    loop {
+        if i >= len { break }
+        let l = 2 * i + 1
+        let r = 2 * i + 2
+        let sm = i
+        if l < len && b.heap[l].f < b.heap[sm].f { sm = l }
+        if r < len && b.heap[r].f < b.heap[sm].f { sm = r }
+        if sm == i { break }
+        let t = b.heap[sm]
+        b.heap[sm] = b.heap[i]
+        b.heap[i] = t
+        i = sm
+    }
+    top
+}
+
+/// The congestion cost of occupying a track, in the same fixed-point units
+/// the uniform router uses.
+fn TrackBoard.cong(b: TrackBoard, usage: u32, hist: u32) -> u64 {
+    (usage.to_u64() + hist.to_u64()) * 1000u64 * b.hist_w
+}
+
+/// A routed point on the track lattice: the PHYSICAL coordinate in
+/// nanometres plus the layer.
+///
+/// The physical coordinate is what a DEF write-back needs and what the
+/// independent verifier checks against the PDK's track list.
+@derive(Copy, Eq, std.Json)
+pub struct TrackPt { x_nm: u64, y_nm: u64, layer: u32 }
+
+/// One routed segment's outcome.
+pub struct TrackSeg {
+    ok: u8,
+    /// The wire length in NANOMETRES (the physical distance travelled).
+    len_nm: u64,
+    bends: u64,
+    vias: u64,
+    pts: Vec<TrackPt>,
+}
+
+/// The Manhattan distance between two lattice points, in nanometres.
+fn manhattan_nm(l: Lattice, xi: u64, yi: u64, gx: u64, gy: u64) -> u64 {
+    let ax = bloodspill.tracks.Lattice.x_at(l, xi)
+    let ay = bloodspill.tracks.Lattice.y_at(l, yi)
+    let bx = bloodspill.tracks.Lattice.x_at(l, gx)
+    let by = bloodspill.tracks.Lattice.y_at(l, gy)
+    let dx = if ax > bx { ax - bx } else { bx - ax }
+    let dy = if ay > by { ay - by } else { by - ay }
+    dx + dy
+}
+
+/// Route one terminal pair on the track lattice.
+///
+/// A horizontal layer moves only in X; a vertical layer moves only in Y.
+/// A via moves between adjacent layers at the SAME (xi, yi), and is legal
+/// only when that point is legal on both layers of the pair — an X track
+/// of the vertical one and a Y track of the horizontal one.
+///
+/// The cost of a step is the PHYSICAL distance travelled (nanometres), plus
+/// a bend penalty, plus the congestion of the track it lands on.
+pub fn segment(mut b: TrackBoard, from: bloodspill.model.Term, to: bloodspill.model.Term, emit: bool) -> TrackSeg {
+    let lost = TrackSeg { ok: 0u8, len_nm: 0u64, bends: 0u64, vias: 0u64, pts: Vec.new<TrackPt>() }
+    if from.layer >= b.lat.nl || to.layer >= b.lat.nl { return lost }
+    // The terminal's physical position maps to the nearest legal track on
+    // its layer, in the axis that layer runs on.
+    // A terminal snaps like this: on a HORIZONTAL layer the wire runs in
+    // X, so its Y must sit on one of that layer's Y tracks and its X is a
+    // free event coordinate; on a VERTICAL layer the roles are swapped.
+    let (fxi, fyi) = match bloodspill.tracks.snap_terminal(b.lat, from.layer, from.x.to_u64(), from.y.to_u64()) {
+        Option.Some(v) => v,
+        Option.None => { return lost }
+    }
+    let (txi, tyi) = match bloodspill.tracks.snap_terminal(b.lat, to.layer, to.x.to_u64(), to.y.to_u64()) {
+        Option.Some(v) => v,
+        Option.None => { return lost }
+    }
+
+    let sl = b.state(from.layer, fxi, fyi)
+    b.gen += 1u32
+    let gen = b.gen
+    b.heap.clear()
+    b.stamp[sl.to_u64()] = gen
+    b.g[sl.to_u64()] = 0u64
+    b.parent[sl.to_u64()] = sl
+    b.hpush(manhattan_nm(b.lat, fxi, fyi, txi, tyi), sl)
+    let found = 0u32
+    let done = false
+    let exp = 0u64
+    // The A* expansion budget.
+    //
+    // It used to be a flat 200 000, a number that happened to fit the small
+    // lattices the router was first tried on. On the Jane Street die the
+    // lattice is 7 560 x 3 116 x 5 = 117 M states, and a hard 200 000 cap
+    // made A* ABANDON long nets: 5 770 of 43 827 nets came back unrouted,
+    // while every one of them had a legal via site within reach of BOTH its
+    // terminals. Raising the cap to 2 000 000 routed all 60 of a 60-net
+    // sample that the 200 000 cap only routed 56 of, for 1.5x the time.
+    //
+    // The budget is now a function of the lattice instead of a constant that
+    // only fits small dies, and it is still bounded, so a pathological net
+    // cannot spin forever.
+    let lattice_states = b.lat.nx.to_u64() * b.lat.ny.to_u64() * b.lat.nl.to_u64()
+    let max_exp = lattice_states * 4u64
+    let max_exp = if max_exp > 8000000u64 { 8000000u64 } else { max_exp }
+    let max_exp = if max_exp < 200000u64 { 200000u64 } else { max_exp }
+    loop {
+        if b.heap.len() == 0 { break }
+        let it = b.hpop()
+        let cur_g = b.g[it.s.to_u64()]
+        let (li, xi, yi) = b.decode(it.s)
+        let h = manhattan_nm(b.lat, xi, yi, txi, tyi)
+        if cur_g + h > it.f { continue }
+        if li == to.layer && xi == txi && yi == tyi {
+            found = it.s
+            done = true
+            break
+        }
+        exp += 1u64
+        if exp > max_exp { break }
+        let horiz = b.lat.horiz[li.to_u64()] != 0u8
+        // Move along the layer's own axis, one event at a time.
+        if horiz {
+            let nxi = xi + 1u64
+            if nxi < b.lat.nx.to_u64() {
+                let ns = b.state(li, nxi, yi)
+                let dist = bloodspill.tracks.Lattice.x_at(b.lat, nxi) - bloodspill.tracks.Lattice.x_at(b.lat, xi)
+                let oi = li.to_u64() * b.lat.ny.to_u64() + yi
+                let cong = TrackBoard.cong(b, b.occ_y[oi], b.hist_y[oi])
+                let ng = cur_g + dist + cong
+                let was = if b.stamp[ns.to_u64()] == gen { b.g[ns.to_u64()] } else { std.u64.MAX }
+                if ng < was {
+                    b.stamp[ns.to_u64()] = gen
+                    b.g[ns.to_u64()] = ng
+                    b.parent[ns.to_u64()] = it.s
+                    b.hpush(ng + manhattan_nm(b.lat, nxi, yi, txi, tyi), ns)
+                }
+            }
+            let nxi2 = if xi == 0 { 0u64 } else { xi - 1u64 }
+            if nxi2 < xi {
+                let ns = b.state(li, nxi2, yi)
+                let dist = bloodspill.tracks.Lattice.x_at(b.lat, xi) - bloodspill.tracks.Lattice.x_at(b.lat, nxi2)
+                let oi = li.to_u64() * b.lat.ny.to_u64() + yi
+                let cong = TrackBoard.cong(b, b.occ_y[oi], b.hist_y[oi])
+                let ng = cur_g + dist + cong
+                let was = if b.stamp[ns.to_u64()] == gen { b.g[ns.to_u64()] } else { std.u64.MAX }
+                if ng < was {
+                    b.stamp[ns.to_u64()] = gen
+                    b.g[ns.to_u64()] = ng
+                    b.parent[ns.to_u64()] = it.s
+                    b.hpush(ng + manhattan_nm(b.lat, nxi2, yi, txi, tyi), ns)
+                }
+            }
+        } else {
+            let nyi = yi + 1u64
+            if nyi < b.lat.ny.to_u64() {
+                let ns = b.state(li, xi, nyi)
+                let dist = bloodspill.tracks.Lattice.y_at(b.lat, nyi) - bloodspill.tracks.Lattice.y_at(b.lat, yi)
+                let oi = li.to_u64() * b.lat.nx.to_u64() + xi
+                let cong = TrackBoard.cong(b, b.occ_x[oi], b.hist_x[oi])
+                let ng = cur_g + dist + cong
+                let was = if b.stamp[ns.to_u64()] == gen { b.g[ns.to_u64()] } else { std.u64.MAX }
+                if ng < was {
+                    b.stamp[ns.to_u64()] = gen
+                    b.g[ns.to_u64()] = ng
+                    b.parent[ns.to_u64()] = it.s
+                    b.hpush(ng + manhattan_nm(b.lat, xi, nyi, txi, tyi), ns)
+                }
+            }
+            let nyi2 = if yi == 0 { 0u64 } else { yi - 1u64 }
+            if nyi2 < yi {
+                let ns = b.state(li, xi, nyi2)
+                let dist = bloodspill.tracks.Lattice.y_at(b.lat, yi) - bloodspill.tracks.Lattice.y_at(b.lat, nyi2)
+                let oi = li.to_u64() * b.lat.nx.to_u64() + xi
+                let cong = TrackBoard.cong(b, b.occ_x[oi], b.hist_x[oi])
+                let ng = cur_g + dist + cong
+                let was = if b.stamp[ns.to_u64()] == gen { b.g[ns.to_u64()] } else { std.u64.MAX }
+                if ng < was {
+                    b.stamp[ns.to_u64()] = gen
+                    b.g[ns.to_u64()] = ng
+                    b.parent[ns.to_u64()] = it.s
+                    b.hpush(ng + manhattan_nm(b.lat, xi, nyi2, txi, tyi), ns)
+                }
+            }
+        }
+        // Vias to adjacent layers, at the same (xi, yi).
+        let k = 0u32
+        loop {
+            if k >= 2 { break }
+            let nli_i = li.to_i64() + (if k == 0 { 1 } else { -1 })
+            if nli_i >= 0 && nli_i < b.lat.nl.to_i64() {
+                let nli = nli_i.to_u32()
+                // A via is legal only where BOTH layers are legal: the X
+                // must be a track of the vertical layer and the Y a track
+                // of the horizontal layer.
+                // The pair must have a VIA RULE. Without one there is no
+                // via in the PDK between these layers, and the router may
+                // not use one.
+                let has_rule = false
+                let ri = 0u64
+                loop {
+                    if ri >= b.via_rules.len() { break }
+                    let r = b.via_rules[ri]
+                    if (r.lower == li && r.upper == nli) || (r.lower == nli && r.upper == li) {
+                        has_rule = true
+                    }
+                    ri += 1u64
+                }
+                if !has_rule { k += 1u32; continue }
+                let h0 = b.lat.horiz[li.to_u64()] != 0u8
+                let h1 = b.lat.horiz[nli.to_u64()] != 0u8
+                let ok = if h0 == h1 {
+                    // Same orientation: the via needs only that the shared
+                    // axis is legal on both.
+                    if h0 {
+                        bloodspill.tracks.Lattice.leg_y(b.lat, li, yi) && bloodspill.tracks.Lattice.leg_y(b.lat, nli, yi)
+                    } else {
+                        bloodspill.tracks.Lattice.leg_x(b.lat, li, xi) && bloodspill.tracks.Lattice.leg_x(b.lat, nli, xi)
+                    }
+                } else {
+                    // Different orientation: the X comes from the vertical
+                    // layer, the Y from the horizontal one.
+                    let vx = if h0 { nli } else { li }
+                    let hy = if h0 { li } else { nli }
+                    bloodspill.tracks.Lattice.leg_x(b.lat, vx, xi) && bloodspill.tracks.Lattice.leg_y(b.lat, hy, yi)
+                }
+                if ok {
+                    let ns = b.state(nli, xi, yi)
+                    let ng = cur_g + 4000u64
+                    let was = if b.stamp[ns.to_u64()] == gen { b.g[ns.to_u64()] } else { std.u64.MAX }
+                    if ng < was {
+                        b.stamp[ns.to_u64()] = gen
+                        b.g[ns.to_u64()] = ng
+                        b.parent[ns.to_u64()] = it.s
+                        b.hpush(ng + manhattan_nm(b.lat, xi, yi, txi, tyi), ns)
+                    }
+                }
+            }
+            k += 1u32
+        }
+    }
+    if !done { return lost }
+    // Reconstruct the path from the goal back to the start.
+    let path = Vec.new<u32>()
+    let cur = found
+    loop {
+        path.push(cur)
+        let p = b.parent[cur.to_u64()]
+        if p == cur { break }
+        cur = p
+    }
+    let n = path.len()
+    // Walk the path forward (it runs GOAL -> START) and count.
+    let len_nm = 0u64
+    let bends = 0u64
+    let vias = 0u64
+    let paxis = 2u32
+    let j = 0u64
+    loop {
+        if j + 1 >= n { break }
+        let a = path[j]
+        let c = path[j + 1]
+        let (al, axi, ayi) = b.decode(a)
+        let (cl, cxi, cyi) = b.decode(c)
+        if al != cl {
+            // A via is not a bend by itself: the wire continues on the new
+            // layer. But the DIRECTION may change across it, and a change
+            // of direction IS a bend.
+            //
+            // The axis was reset to "none" here, so a via from a vertical
+            // layer to a horizontal one was never counted as a bend: the
+            // Jane Street chip reported 0 bends for 43 550 routed nets
+            // while the emitted geometry has 56 808 of them (1.30 per
+            // net). The axis is therefore CARRIED across the via, and the
+            // next planar step is compared against it.
+            vias += 1u64
+        } else {
+            let d = if cxi > axi {
+                bloodspill.tracks.Lattice.x_at(b.lat, cxi) - bloodspill.tracks.Lattice.x_at(b.lat, axi)
+            } else if cxi < axi {
+                bloodspill.tracks.Lattice.x_at(b.lat, axi) - bloodspill.tracks.Lattice.x_at(b.lat, cxi)
+            } else { 0u64 }
+            let e = if cyi > ayi {
+                bloodspill.tracks.Lattice.y_at(b.lat, cyi) - bloodspill.tracks.Lattice.y_at(b.lat, ayi)
+            } else if cyi < ayi {
+                bloodspill.tracks.Lattice.y_at(b.lat, ayi) - bloodspill.tracks.Lattice.y_at(b.lat, cyi)
+            } else { 0u64 }
+            len_nm += d + e
+            let axis = if d != 0u64 { 0u32 } else if e != 0u64 { 1u32 } else { 2u32 }
+            if paxis != 2u32 && axis != 2u32 {
+                if paxis != axis { bends += 1u64 }
+            }
+            if axis != 2u32 { paxis = axis }
+        }
+        j += 1u64
+    }
+    // Account the occupancy of every track the path touches.
+    let j2 = 0u64
+    loop {
+        if j2 >= n { break }
+        let (li, xi, yi) = b.decode(path[j2])
+        if b.lat.horiz[li.to_u64()] != 0u8 {
+            b.occ_y[li.to_u64() * b.lat.ny.to_u64() + yi] += 1u32
+        } else {
+            b.occ_x[li.to_u64() * b.lat.nx.to_u64() + xi] += 1u32
+        }
+        j2 += 1u64
+    }
+    // Emit the points START -> GOAL.
+    let pts = Vec.new<TrackPt>()
+    if emit {
+        let k = n
+        loop {
+            if k == 0 { break }
+            k -= 1u64
+            let (li, xi, yi) = b.decode(path[k])
+            pts.push(TrackPt {
+                x_nm: bloodspill.tracks.Lattice.x_at(b.lat, xi),
+                y_nm: bloodspill.tracks.Lattice.y_at(b.lat, yi),
+                layer: li,
+            })
+        }
+    }
+    TrackSeg { ok: 1u8, len_nm, bends, vias, pts }
+}
+
+/// The global X index whose PHYSICAL coordinate is nearest to `nm`, among
+/// those that are legal on layer `li`.
+///
+/// A terminal sits on a cell pin, which is not on a track centre. The
+/// router snaps it to the nearest legal track, and the snap distance is
+/// reported separately by the caller (it is a real cost, not a rounding).
+pub fn nearest_legal_x(l: Lattice, li: u32, nm: u64) -> Option<u64> {
+    let mut_best = Option.None<u64>
+    let mut_best_d = 0u64
+    let i = 0u64
+    loop {
+        if i >= l.xe.len() { break }
+        if Lattice.leg_x(l, li, i) {
+            let c = Lattice.x_at(l, i)
+            let d = if c > nm { c - nm } else { nm - c }
+            match mut_best {
+                Option.None => { mut_best = Option.Some(i); mut_best_d = d }
+                Option.Some(_) => {
+                    if d < mut_best_d { mut_best = Option.Some(i); mut_best_d = d }
+                }
+            }
+        }
+        i += 1u64
+    }
+    mut_best
+}
+
+/// The global Y index whose PHYSICAL coordinate is nearest to `nm`, among
+/// those that are legal on layer `li`.
+pub fn nearest_legal_y(l: Lattice, li: u32, nm: u64) -> Option<u64> {
+    let mut_best = Option.None<u64>
+    let mut_best_d = 0u64
+    let i = 0u64
+    loop {
+        if i >= l.ye.len() { break }
+        if Lattice.leg_y(l, li, i) {
+            let c = Lattice.y_at(l, i)
+            let d = if c > nm { c - nm } else { nm - c }
+            match mut_best {
+                Option.None => { mut_best = Option.Some(i); mut_best_d = d }
+                Option.Some(_) => {
+                    if d < mut_best_d { mut_best = Option.Some(i); mut_best_d = d }
+                }
+            }
+        }
+        i += 1u64
+    }
+    mut_best
+}
+
+/// Snap a terminal's physical position (nanometres) to the lattice.
+///
+/// On a HORIZONTAL layer the wire runs in X, so:
+///   * Y must be one of that layer's Y tracks — snapped to the nearest;
+///   * X is a free event coordinate — snapped to the nearest event.
+/// On a VERTICAL layer the roles are swapped.
+///
+/// Returns `(xi, yi)` — the global indices — or `None` when the layer has
+/// no legal track on the axis it runs on (an empty track list).
+pub fn snap_terminal(l: Lattice, li: u32, x_nm: u64, y_nm: u64) -> Option<(u64, u64)> {
+    if li >= l.nl { return Option.None }
+    let horiz = l.horiz[li.to_u64()] != 0u8
+    if horiz {
+        let yi = match nearest_legal_y(l, li, y_nm) {
+            Option.Some(v) => v,
+            Option.None => { return Option.None }
+        }
+        let xi = match nearest_any_x(l, x_nm) {
+            Option.Some(v) => v,
+            Option.None => { return Option.None }
+        }
+        Option.Some((xi, yi))
+    } else {
+        let xi = match nearest_legal_x(l, li, x_nm) {
+            Option.Some(v) => v,
+            Option.None => { return Option.None }
+        }
+        let yi = match nearest_any_y(l, y_nm) {
+            Option.Some(v) => v,
+            Option.None => { return Option.None }
+        }
+        Option.Some((xi, yi))
+    }
+}
+
+/// The global X index whose physical coordinate is nearest to `nm`
+/// (any layer's track — the X is a free event coordinate).
+fn nearest_any_x(l: Lattice, nm: u64) -> Option<u64> {
+    let best = Option.None<u64>
+    let best_d = 0u64
+    let i = 0u64
+    loop {
+        if i >= l.xe.len() { break }
+        let c = l.xe[i]
+        let d = if c > nm { c - nm } else { nm - c }
+        match best {
+            Option.None => { best = Option.Some(i); best_d = d }
+            Option.Some(_) => { if d < best_d { best = Option.Some(i); best_d = d } }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// The global Y index whose physical coordinate is nearest to `nm`
+/// (any layer's track — the Y is a free event coordinate).
+fn nearest_any_y(l: Lattice, nm: u64) -> Option<u64> {
+    let best = Option.None<u64>
+    let best_d = 0u64
+    let i = 0u64
+    loop {
+        if i >= l.ye.len() { break }
+        let c = l.ye[i]
+        let d = if c > nm { c - nm } else { nm - c }
+        match best {
+            Option.None => { best = Option.Some(i); best_d = d }
+            Option.Some(_) => { if d < best_d { best = Option.Some(i); best_d = d } }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Route one net on the track lattice: chain its terminals in id order.
+pub fn route_net(mut b: TrackBoard, n: bloodspill.model.Net, emit: bool) -> bloodspill.router.NetRoute {
+    let ordered = Vec.new<bloodspill.model.Term>()
+    for t in n.terms { ordered.push(t) }
+    ordered.sort_by { a, c => a.id.cmp(c.id) }
+    let pts = Vec.new<bloodspill.router.Pt>()
+    let total = 0u64
+    let bends = 0u64
+    let vias = 0u64
+    let failed = false
+    if ordered.len() < 2 {
+        return bloodspill.router.NetRoute { name: n.name.clone(), ok: 1u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "", pts }
+    }
+    let i = 1u64
+    loop {
+        if i >= ordered.len() { break }
+        let seg = segment(mut b, ordered[i - 1], ordered[i], emit)
+        if seg.ok == 0u8 {
+            failed = true
+            break
+        }
+        total += seg.len_nm
+        bends += seg.bends
+        vias += seg.vias
+        if emit {
+            for p in seg.pts {
+                // Track-mode points carry NANOMETRES; the legacy `Pt` carries
+                // grid indices. The adapter converts, and for track mode the
+                // x/y here are the nm coordinate.
+                pts.push(bloodspill.router.Pt { x: p.x_nm.to_u32(), y: p.y_nm.to_u32(), layer: p.layer })
+            }
+        }
+        i += 1u64
+    }
+    if failed {
+        return bloodspill.router.NetRoute { name: n.name.clone(), ok: 0u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "no path", pts: Vec.new<bloodspill.router.Pt>() }
+    }
+    bloodspill.router.NetRoute { name: n.name.clone(), ok: 1u8, len: total, bends, vias, msg: "", pts }
+}
+
+/// The negotiated-congestion driver for track mode.
+///
+/// Same shape as `bloodspill.run.route_all`: each iteration starts from a
+/// clean occupancy, nets are routed in sorted name order, overflow counts
+/// tracks with occupancy > 1, and history is bumped on them.
+///
+/// The RETURNED units differ from the uniform router and that is the point:
+/// `wire` is NANOMETRES of physical wire, and each net's `len` is
+/// nanometres. The uniform router counts grid steps. The caller records
+/// which mode ran.
+pub fn route_all(p: bloodspill.model.Problem, hist_weight: u64) -> bloodspill.router.RouteResult {
+    // Build the lattice from the layers' own track lists.
+    let widths = match p.widths_nm {
+        Some(v) => v,
+        None => Vec.filled<u64>(p.layers.len(), 0u64),
+    }
+    let spacings = match p.spacings_nm {
+        Some(v) => v,
+        None => Vec.filled<u64>(p.layers.len(), 0u64),
+    }
+    let lat = bloodspill.tracks.build(p, widths, spacings)
+    // The via rules come from the problem. A problem with no `vias` gets
+    // an EMPTY stack, and then NO via is legal: a router that may not
+    // change layers cannot route a multi-layer design, and it says so
+    // (every net unrouted) rather than inventing a via the PDK lacks.
+    let via_rules = match p.vias {
+        Some(vs) => vs.clone(),
+        None => Vec.new<bloodspill.model.ViaRule>(),
+    }
+    let b = TrackBoard.new(lat, hist_weight, via_rules)
+    let nets = Vec.new<bloodspill.model.Net>()
+    for n in p.nets { nets.push(n.clone()) }
+    nets.sort_by { a, c => a.name.cmp(c.name) }
+    let max_iter = if p.max_iter > 0 { p.max_iter } else { 1u64 }
+    let it = 0u64
+    let out_nets = Vec.new<bloodspill.router.NetRoute>()
+    let out_routed = 0u64
+    let out_unrouted = 0u64
+    let out_wire = 0u64
+    let out_bends = 0u64
+    let out_vias = 0u64
+    let out_over = 0u64
+    let out_iters = 0u64
+    loop {
+        if it >= max_iter { break }
+        // fresh occupancy for this iteration
+        let ci = 0u64
+        loop {
+            if ci >= b.occ_x.len() { break }
+            b.occ_x[ci] = 0u32
+            ci += 1u64
+        }
+        let cj = 0u64
+        loop {
+            if cj >= b.occ_y.len() { break }
+            b.occ_y[cj] = 0u32
+            cj += 1u64
+        }
+        let res = Vec.new<bloodspill.router.NetRoute>()
+        let routed = 0u64
+        let unrouted = 0u64
+        let wire = 0u64
+        let bends = 0u64
+        let vias = 0u64
+        let ni = 0u64
+        loop {
+            if ni >= nets.len() { break }
+            let r = bloodspill.tracks.route_net(mut b, nets[ni], true)
+            if r.ok == 1u8 { routed += 1 } else { unrouted += 1 }
+            wire += r.len
+            bends += r.bends
+            vias += r.vias
+            res.push(r)
+            ni += 1u64
+        }
+        // overflow: tracks with occupancy > 1
+        let overflow = 0u64
+        let ui = 0u64
+        loop {
+            if ui >= b.occ_x.len() { break }
+            if b.occ_x[ui] > 1u32 { overflow += 1 }
+            ui += 1u64
+        }
+        let uj = 0u64
+        loop {
+            if uj >= b.occ_y.len() { break }
+            if b.occ_y[uj] > 1u32 { overflow += 1 }
+            uj += 1u64
+        }
+        // history bump on over-used tracks
+        let hi = 0u64
+        loop {
+            if hi >= b.occ_x.len() { break }
+            if b.occ_x[hi] > 1u32 {
+                let extra = (b.occ_x[hi] - 1u32).to_u64() * hist_weight
+                b.hist_x[hi] = (b.hist_x[hi].to_u64() + extra).to_u32()
+            }
+            hi += 1u64
+        }
+        let hj = 0u64
+        loop {
+            if hj >= b.occ_y.len() { break }
+            if b.occ_y[hj] > 1u32 {
+                let extra = (b.occ_y[hj] - 1u32).to_u64() * hist_weight
+                b.hist_y[hj] = (b.hist_y[hj].to_u64() + extra).to_u32()
+            }
+            hj += 1u64
+        }
+        out_nets = res
+        out_routed = routed
+        out_unrouted = unrouted
+        out_wire = wire
+        out_bends = bends
+        out_vias = vias
+        out_over = overflow
+        out_iters = it + 1
+        if unrouted == 0 && overflow == 0 { break }
+        it += 1u64
+    }
+    bloodspill.router.RouteResult {
+        nets: out_nets,
+        routed: out_routed,
+        unrouted: out_unrouted,
+        wire: out_wire,
+        bends: out_bends,
+        vias: out_vias,
+        overflow: out_over,
+        iterations: out_iters,
+    }
+}

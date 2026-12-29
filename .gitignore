@@ -6,3 +6,5 @@
 *.exp
 *.o
 *.obj
+# the built native binary is a build artefact (scripts/build-bloodspill.sh)
+/bloodspill

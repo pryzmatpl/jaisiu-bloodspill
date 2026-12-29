@@ -7,7 +7,7 @@
 namespace bloodspill.model
 
 /// One routing layer in the stack.
-@derive(Copy, Eq, std.Json)
+@derive(Eq, std.Json)
 pub struct Layer {
     /// Preferred direction: true = horizontal, false = vertical.
     horizontal: bool,
@@ -15,6 +15,45 @@ pub struct Layer {
     cost: u64,
     /// Vias may connect to this layer.
     via_ok: bool,
+    /// This layer's real routing tracks, in NANOMETRES.
+    ///
+    /// `x` are the tracks a VERTICAL wire runs on; `y` are the tracks a
+    /// HORIZONTAL wire runs on. Empty means the layer has no track list and
+    /// the router falls back to the uniform grid for it.
+    ///
+    /// Optional in JSON so a problem without track data needs no field.
+    tracks: Option<TrackSet>,
+    /// Decimation: keep every `track_step`-th track of each list. 1 = every
+    /// track. A step above 1 restricts which tracks a wire may use, and the
+    /// router reports the step it used.
+    track_step: u64,
+}
+
+/// One layer's track lists.
+@derive(Eq, std.Json)
+pub struct TrackSet {
+    /// Track coordinates in nanometres, ascending. x first, then y.
+    x: Vec<u64>,
+    y: Vec<u64>,
+}
+
+/// One via rule: how two adjacent layers are connected.
+///
+/// The rule names the layer indices it joins; the router checks that the
+/// via's centre is legal on BOTH of them (an X track of the vertical layer,
+/// a Y track of the horizontal layer) before it is allowed.
+@derive(Copy, Eq, std.Json)
+pub struct ViaRule {
+    /// Lower layer index.
+    lower: u32,
+    /// Upper layer index.
+    upper: u32,
+    /// The cut size in nanometres (square).
+    cut_nm: u64,
+    /// The metal enclosure around the cut, in nanometres.
+    enclosure_nm: u64,
+    /// How many neighbouring tracks the via's footprint blocks.
+    halo: u64,
 }
 
 /// A terminal (pin) of a net.
@@ -62,4 +101,22 @@ pub struct Problem {
     nets: Vec<Net>,
     /// Obstacles. Optional in JSON so a problem without them needs no field.
     blocks: Option<Vec<Block>>,
+    /// TRACK MODE. When true the router routes on the PDK's real tracks
+    /// (each layer's `tracks`) instead of on the uniform `grid_um` box
+    /// grid. When absent or false the legacy uniform-grid router runs
+    /// unchanged, so every measurement taken with the legacy path stays
+    /// valid.
+    track_mode: Option<bool>,
+    /// The via stack, in track mode. Optional.
+    vias: Option<Vec<ViaRule>>,
+    /// The metal width of each layer, in NANOMETRES. Indexed by layer.
+    ///
+    /// This is the PDK's own number and it is what makes a route
+    /// DRC-clean: a wire of width `w` with spacing `s` blocks its own
+    /// track plus every neighbouring track within `w + s`.
+    ///
+    /// Optional.
+    widths_nm: Option<Vec<u64>>,
+    /// The minimum spacing of each layer, in NANOMETRES. Indexed by layer.
+    spacings_nm: Option<Vec<u64>>,
 }
