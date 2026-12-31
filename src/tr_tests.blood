@@ -15,6 +15,7 @@ test "lattice is the union of the layers' tracks" {
         layers: layers2(), nets: Vec.new<bloodspill.model.Net>(),
         blocks: Option.None, track_mode: Option.Some(true), vias: Option.None,
         widths_nm: Option.None, spacings_nm: Option.None,
+        max_exp: Option.None,
     }
     let lat = bloodspill.tracks.build(p, Vec.filled<u64>(2, 0u64), Vec.filled<u64>(2, 0u64))
     assert lat.nx == 6u32
@@ -31,6 +32,7 @@ test "terminal snapping on a horizontal layer takes its Y from a track" {
         layers: layers2(), nets: Vec.new<bloodspill.model.Net>(),
         blocks: Option.None, track_mode: Option.Some(true), vias: Option.None,
         widths_nm: Option.None, spacings_nm: Option.None,
+        max_exp: Option.None,
     }
     let lat = bloodspill.tracks.build(p, Vec.filled<u64>(2, 0u64), Vec.filled<u64>(2, 0u64))
     let s = bloodspill.tracks.snap_terminal(lat, 0u32, 420u64, 420u64)
@@ -87,6 +89,7 @@ fn sg_problem(move nets: Vec<bloodspill.model.Net>) -> bloodspill.model.Problem 
         ]),
         widths_nm: Option.Some([160u64, 200u64]),
         spacings_nm: Option.Some([180u64, 210u64]),
+        max_exp: Option.None,
     }
 }
 
@@ -134,6 +137,7 @@ test "decimation restricts which tracks a wire may use" {
         layers, nets: Vec.new<bloodspill.model.Net>(), blocks: Option.None,
         track_mode: Option.Some(true), vias: Option.None,
         widths_nm: Option.None, spacings_nm: Option.None,
+        max_exp: Option.None,
     }
     let lat = bloodspill.tracks.build(p, Vec.filled<u64>(2, 0u64), Vec.filled<u64>(2, 0u64))
     // with step 2 the layer keeps every other track; the count of legal
@@ -204,8 +208,85 @@ test "a long net on a big lattice is routed, not abandoned" {
             bloodspill.model.ViaRule { lower: 0u32, upper: 1u32, cut_nm: 190u64, enclosure_nm: 50u64, halo: 1u64 }
         ]),
         widths_nm: Option.Some([160u64, 200u64]), spacings_nm: Option.Some([180u64, 210u64]),
+        max_exp: Option.None,
     }
     let r = bloodspill.tracks.route_all(p, 1u64)
     assert r.routed == 1
     assert r.unrouted == 0
+}
+
+/// Six nets that all want the same Metal1 row: the congested problem the
+/// iteration loop is tested on.
+fn congested_nets() -> Vec<bloodspill.model.Net> {
+    let ns = Vec.new<bloodspill.model.Net>()
+    let k = 0u64
+    loop {
+        if k >= 6u64 { break }
+        let n = bloodspill.model.Net { name: "c", kind: 0, terms: Vec.new<bloodspill.model.Term>() }
+        n.terms.push(bloodspill.model.Term { id: 0u64, x: 420u32, y: 840u32, layer: 0u32 })
+        n.terms.push(bloodspill.model.Term { id: 1u64, x: 2100u32, y: 840u32, layer: 0u32 })
+        ns.push(n)
+        k += 1u64
+    }
+    ns
+}
+
+// ---------------------------------------------------------------------------
+// The negotiated-congestion loop must never return FEWER routed nets than a
+
+// single iteration.
+//
+// The loop bumps history on every over-used track. The congestion cost of
+// landing on a track is `(usage + history) * 1000 * hist_w`, so the history
+// is what makes the router spread out — and it used to be MONOTONIC: every
+// iteration added to it and nothing ever took it away.
+//
+// On the Jane Street die's 450-net window that made the loop DIVERGE.
+// Measured 2026-12-29:
+//
+//   max_iter = 1 -> 445 routed, 5 unrouted, 1035 overflow, 40 s
+//   max_iter = 5 -> 254 routed, 196 unrouted, 1477 overflow, 18 min   (BUG)
+//   max_iter = 5 -> 448 routed, 2 unrouted, 1998 overflow, 22 min     (FIXED)
+//
+// The history grew until the router could no longer afford the tracks it
+// needed, and gave up on nets it had already routed. Taking the last
+// iteration threw 191 nets away.
+//
+// Two things were wrong and both are fixed:
+//   * the loop keeps the BEST iteration, not the last (the loop is not
+//     monotone, so "the last one" is not a valid answer), and
+//   * the history DECAYS between iterations (2/3 survives), so it is a
+//     memory of the last round and not an unbounded tally.
+//
+// This test pins the property: max_iter = 4 must route AT LEAST as many nets
+// as max_iter = 1. NOTE: this synthetic 6-net lattice is too small to
+// reproduce the divergence itself (both iterations route all 6) — the real
+// reproduction is the 450-net window above. The test is a guard, not the
+// proof.
+// ---------------------------------------------------------------------------
+test "more iterations never route fewer nets than one" {
+    // A deliberately congested lattice: three horizontal Metal1 tracks and
+    // four nets that all want the same row, plus two that need to cross.
+    let p1 = bloodspill.model.Problem {
+        name: "cg1", grid_um: 10.0, die_x1: 1723.68, die_y1: 710.22, max_iter: 1,
+        layers: sg_layers(), nets: congested_nets(), blocks: Option.None, track_mode: Option.Some(true),
+        vias: Option.Some([
+            bloodspill.model.ViaRule { lower: 0u32, upper: 1u32, cut_nm: 190u64, enclosure_nm: 50u64, halo: 1u64 }
+        ]),
+        widths_nm: Option.Some([160u64, 200u64]), spacings_nm: Option.Some([180u64, 210u64]),
+        max_exp: Option.None,
+    }
+    let r1 = bloodspill.tracks.route_all(p1, 1u64)
+    let p4 = bloodspill.model.Problem {
+        name: "cg4", grid_um: 10.0, die_x1: 1723.68, die_y1: 710.22, max_iter: 4,
+        layers: sg_layers(), nets: congested_nets(), blocks: Option.None, track_mode: Option.Some(true),
+        vias: Option.Some([
+            bloodspill.model.ViaRule { lower: 0u32, upper: 1u32, cut_nm: 190u64, enclosure_nm: 50u64, halo: 1u64 }
+        ]),
+        widths_nm: Option.Some([160u64, 200u64]), spacings_nm: Option.Some([180u64, 210u64]),
+        max_exp: Option.None,
+    }
+    let r4 = bloodspill.tracks.route_all(p4, 1u64)
+    // The BEST iteration is kept, so four iterations cannot be worse.
+    assert r4.routed >= r1.routed
 }

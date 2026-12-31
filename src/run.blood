@@ -104,6 +104,7 @@ pub fn route_all(p: bloodspill.model.Problem, hist_weight: u64) -> bloodspill.ro
     }
     bloodspill.router.RouteResult {
         nets: out_nets,
+        expansions: 0u64,
         routed: out_routed,
         unrouted: out_unrouted,
         wire: out_wire,

@@ -169,3 +169,39 @@ not from the router's own bookkeeping. It is extended to cover track mode.
   PDK's real tracks with the PDK's own width/spacing/via rules**. It is
   *not* a DRC-clean metal until a foundry deck says so, and no claim here
   says otherwise.
+
+## The negotiated-congestion loop is NOT monotone
+
+The loop runs `max_iter` passes over the whole netlist. Each pass starts
+from a clean occupancy, bumps `hist_x`/`hist_y` on every over-used track,
+and re-routes. The history is what makes the router spread out — the
+congestion cost of landing on a track is `(usage + history) * 1000 * hist_w`.
+
+**Measured on the Jane Street die 450-net window, 2026-12-29** (20 of the
+450 unrouted at one iteration):
+
+| max_iter | routed | unrouted | overflow | wall |
+|---|---|---|---|---|
+| 1 | 445 | 5 | 1 035 | 40 s |
+| 5 | 254 | 196 | 1 477 | 18 min |
+| 5 (fixed) | **448** | **2** | 1 998 | 22 min |
+
+The history used to be **monotonic** — it only ever grew, across every
+iteration of the loop. After a few passes a track that had been over-used
+cost more than any path could afford, the router refused tracks it needed,
+and gave up on nets it had already routed. **The last iteration was the
+worst one**, and it is the one that was returned.
+
+Two changes (`5cc023074`):
+
+* the loop **keeps the iteration with the most routed nets** (ties broken
+  by least overflow), not the last one;
+* the history **decays between iterations** (two thirds survives), so it is
+  a memory of the last round rather than an unbounded tally.
+
+`max_iter = 1` is unchanged (197/200 on the 200-net sample, same time).
+`max_iter > 1` is therefore a strict improvement, never a regression.
+
+**Do not drop `max_iter` back to 1 to save time.** On the window above, one
+iteration costs 40 s and routes 445; five iterations cost 22 min and route
+448. The three extra nets are the whole point.

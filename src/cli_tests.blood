@@ -1,0 +1,17 @@
+namespace bloodspill.clitests
+
+test "the version string is the package version" {
+    assert bloodspill.version() == "0.2.0"
+}
+
+test "the result schema is the v1 name" {
+    assert bloodspill.result_schema() == "bloodspill.result/v1"
+}
+
+test "the usage text names the options and the exit codes" {
+    let u = bloodspill.usage_text()
+    assert u.starts_with("usage: bloodspill")
+    assert u.contains("--help")
+    assert u.contains("--version")
+    assert u.contains("Exit codes")
+}

@@ -130,6 +130,7 @@ const geomRouted = (result.nets ?? []).filter((n) => n.ok === 1).length;
 const geomUnrouted = (result.nets ?? []).filter((n) => n.ok !== 1).length;
 
 const summary = {
+  schema_version: "bloodspill.verify-grid/v1",
   problem: problem.name,
   grid: `${nx}x${ny}`,
   layers: nl,
@@ -151,4 +152,16 @@ console.log(JSON.stringify(summary));
 if (problems.length > 0) {
   console.error(problems.slice(0, 20).join("\n"));
 }
-process.exit(summary.ok ? 0 : 1);
+// MEASURED 2026-12-30: the exit code depended only on `summary.ok`, which
+// ignores three fatal classes that `problems` collects — a net in the result
+// but not in the problem, a net marked routed with no points, and a point out
+// of bounds. So the verifier PRINTED the defect and then exited 0.
+//
+// The unit test "rejects a net that is in the result but not in the problem"
+// asserted exit 1 and was failing on the untouched tree for exactly this
+// reason: the defect was detected but not enforced.
+//
+// Every collected problem is a defect the verifier exists to catch, so any
+// problem must fail the gate. `summary.ok` stays as the geometric verdict,
+// and the exit code is the conjunction of the two.
+process.exit(summary.ok && problems.length === 0 ? 0 : 1);

@@ -119,4 +119,15 @@ pub struct Problem {
     widths_nm: Option<Vec<u64>>,
     /// The minimum spacing of each layer, in NANOMETRES. Indexed by layer.
     spacings_nm: Option<Vec<u64>>,
+    /// The A* expansion budget, PER SEGMENT. Optional.
+    ///
+    /// The default is a function of the lattice (bounded 200 000 .. 8 000
+    /// 000). A net that needs more states than the cap to find its path
+    /// comes back `unrouted` with `exp == max_exp` — "the budget ran out",
+    /// NOT "no path". This field lets a caller raise the cap without a
+    /// rebuild, so "unrouted because the cap was too low" is a knob, not
+    /// a verdict.
+    ///
+    /// Optional: absent or 0 means the lattice-derived default.
+    max_exp: Option<u64>,
 }

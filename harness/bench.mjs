@@ -45,7 +45,12 @@ export function runPhotonip(p) {
 export function runBloodspill(p, bin) {
   const tmp = `/tmp/bs-${process.pid}-${Date.now()}.json`;
   fs.writeFileSync(tmp, JSON.stringify(p));
-  const out = execFileSync(bin, [tmp], { encoding: "utf8" });
+  // MEASURED 2026-12-30: bloodspill prints the FULL per-net route — 2.77 MB
+  // for the 13,044-net INT8 NPU problem — and execFileSync defaults to a 1 MB
+  // maxBuffer. Without this the harness died with SIGTERM on the exact
+  // problem the measurement record cites as its reproduction path. The result
+  // is the LAST line of stdout, so the buffer only has to hold it.
+  const out = execFileSync(bin, [tmp], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   fs.unlinkSync(tmp);
   return JSON.parse(out.trim().split("\n").pop());
 }

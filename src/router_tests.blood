@@ -27,6 +27,7 @@ fn prob(move nets: Vec<bloodspill.model.Net>) -> bloodspill.model.Problem {
         vias: Option.None,
         widths_nm: Option.None,
         spacings_nm: Option.None,
+        max_exp: Option.None,
     }
 }
 

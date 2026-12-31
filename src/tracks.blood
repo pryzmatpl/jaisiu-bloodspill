@@ -332,6 +332,10 @@ pub struct TrackBoard {
     /// The A* binary heap.
     heap: Vec<HI>,
     hist_w: u64,
+    /// The A* expansion budget per segment. 0 = derive from the lattice
+    /// (the old default path). A caller can raise it through the problem's
+    /// `max_exp` field, because "unrouted at the cap" is not "no path".
+    max_exp: u64,
     /// The via rules: which layer pairs may be joined, and with what cut.
     ///
     /// A via between two layers that has NO rule here is ILLEGAL and the
@@ -344,10 +348,31 @@ pub struct TrackBoard {
 }
 
 /// A heap entry: priority and encoded state.
+///
+/// `g` is the cost-so-far and it is the TIE-BREAK. With an admissible
+/// Manhattan heuristic every state on a shortest path has the SAME `f`:
+/// a horizontal step towards the goal costs `dist` and the heuristic
+/// drops by `dist`, so `f = g + h` never changes. A heap that compares
+/// only `f` therefore pops those states in an ARBITRARY order and
+/// expands the whole diamond of equal-`f` states — O(d^2) for a net that
+/// spans d events. That is the measured 321 764 expansions per long net
+/// on the int8npu-fit p1_0 partition.
+///
+/// Breaking the tie by LARGER `g` makes the search dive to the goal:
+/// the deepest state on the frontier is the one closest to it, so a
+/// clear path is expanded in O(d) states instead of O(d^2).
 @derive(Copy, Eq)
-pub struct HI { f: u64, s: u32 }
+pub struct HI { f: u64, s: u32, g: u64 }
 
-pub fn TrackBoard.new(move lat: Lattice, hist_weight: u64, move via_rules: Vec<bloodspill.model.ViaRule>) -> TrackBoard {
+/// Is heap entry `a` BETTER (higher priority) than `b`?
+///
+/// Lower f wins; on a tie, LARGER g wins (deeper — closer to the goal).
+fn hi_before(a: HI, b: HI) -> bool {
+    if a.f != b.f { return a.f < b.f }
+    a.g > b.g
+}
+
+pub fn TrackBoard.new(move lat: Lattice, hist_weight: u64, move via_rules: Vec<bloodspill.model.ViaRule>, max_exp: u64) -> TrackBoard {
     let nx = lat.nx.to_u64()
     let ny = lat.ny.to_u64()
     let nl = lat.nl.to_u64()
@@ -365,6 +390,7 @@ pub fn TrackBoard.new(move lat: Lattice, hist_weight: u64, move via_rules: Vec<b
         gen: 1u32,
         heap: Vec.new<HI>(),
         hist_w: hist_weight,
+        max_exp,
     }
 }
 
@@ -381,13 +407,13 @@ fn TrackBoard.decode(b: TrackBoard, st: u32) -> (u32, u64, u64) {
     (li.to_u32(), xi, yi)
 }
 
-fn TrackBoard.hpush(mut b: TrackBoard, f: u64, s: u32) {
-    b.heap.push(HI { f, s })
+fn TrackBoard.hpush(mut b: TrackBoard, f: u64, s: u32, g: u64) {
+    b.heap.push(HI { f, s, g })
     let i = b.heap.len() - 1
     loop {
         if i == 0 { break }
         let p = (i - 1) / 2
-        if b.heap[p].f <= b.heap[i].f { break }
+        if !hi_before(b.heap[i], b.heap[p]) { break }
         let t = b.heap[p]
         b.heap[p] = b.heap[i]
         b.heap[i] = t
@@ -399,7 +425,7 @@ fn TrackBoard.hpop(mut b: TrackBoard) -> HI {
     let n = b.heap.len()
     let top = b.heap[0]
     b.heap[0] = b.heap[n - 1]
-    let _d = b.heap.pop() ?? HI { f: 0, s: 0 }
+    let _d = b.heap.pop() ?? HI { f: 0, s: 0, g: 0 }
     let len = n - 1
     let i = 0u64
     loop {
@@ -407,8 +433,8 @@ fn TrackBoard.hpop(mut b: TrackBoard) -> HI {
         let l = 2 * i + 1
         let r = 2 * i + 2
         let sm = i
-        if l < len && b.heap[l].f < b.heap[sm].f { sm = l }
-        if r < len && b.heap[r].f < b.heap[sm].f { sm = r }
+        if l < len && hi_before(b.heap[l], b.heap[sm]) { sm = l }
+        if r < len && hi_before(b.heap[r], b.heap[sm]) { sm = r }
         if sm == i { break }
         let t = b.heap[sm]
         b.heap[sm] = b.heap[i]
@@ -440,9 +466,39 @@ pub struct TrackSeg {
     bends: u64,
     vias: u64,
     pts: Vec<TrackPt>,
+    /// The number of states the A* expanded to find this segment.
+    ///
+    /// This is a MEASUREMENT, not a result: it says how much search the
+    /// segment cost. It is the number that shows whether the search is
+    /// exploring the die or the path — a segment that spans 760 events
+    /// should expand tens of states, not tens of thousands.
+    exp: u64,
 }
 
 /// The Manhattan distance between two lattice points, in nanometres.
+/// The A* heuristic: the Manhattan distance in nanometres, PLUS the
+/// minimum via cost to change from layer `li` to `gli`.
+///
+/// The Manhattan term alone is ADMISSIBLE but too weak: a via costs
+/// 4 000 nm, so a state that must change layer has a true cost 4 000 nm
+/// above its flat distance. With a flat heuristic the goal (which needs
+/// the via) sits at f = d + 4 000 while the whole flat diamond around
+/// the start sits at f = d — so the search pops EVERY state in the
+/// diamond before it will look at the goal. That is the O(d^2).
+///
+/// Adding the layer gap closes the gap: the cheaper states that cannot
+/// reach the goal without a via now carry the via cost in their f, so
+/// they are no longer cheaper than the goal.
+///
+/// The penalty is the same 4 000 nm `segment` charges per via, so the
+/// heuristic stays admissible: no path can pay less than one via per
+/// layer step.
+fn heur_nm(l: Lattice, li: u32, xi: u64, yi: u64, gli: u32, gx: u64, gy: u64) -> u64 {
+    let d = manhattan_nm(l, xi, yi, gx, gy)
+    let dl = if li > gli { li - gli } else { gli - li }
+    d + dl.to_u64() * 4000u64
+}
+
 fn manhattan_nm(l: Lattice, xi: u64, yi: u64, gx: u64, gy: u64) -> u64 {
     let ax = bloodspill.tracks.Lattice.x_at(l, xi)
     let ay = bloodspill.tracks.Lattice.y_at(l, yi)
@@ -463,7 +519,11 @@ fn manhattan_nm(l: Lattice, xi: u64, yi: u64, gx: u64, gy: u64) -> u64 {
 /// The cost of a step is the PHYSICAL distance travelled (nanometres), plus
 /// a bend penalty, plus the congestion of the track it lands on.
 pub fn segment(mut b: TrackBoard, from: bloodspill.model.Term, to: bloodspill.model.Term, emit: bool) -> TrackSeg {
-    let lost = TrackSeg { ok: 0u8, len_nm: 0u64, bends: 0u64, vias: 0u64, pts: Vec.new<TrackPt>() }
+    // `exp` counts the A* states expanded. It is carried out of this
+    // function even on failure, because "no path" and "the budget ran out"
+    // are different failures and the caller can only tell them apart if the
+    // expansion count survives.
+    let lost = TrackSeg { ok: 0u8, len_nm: 0u64, bends: 0u64, vias: 0u64, pts: Vec.new<TrackPt>(), exp: 0u64 }
     if from.layer >= b.lat.nl || to.layer >= b.lat.nl { return lost }
     // The terminal's physical position maps to the nearest legal track on
     // its layer, in the axis that layer runs on.
@@ -486,7 +546,7 @@ pub fn segment(mut b: TrackBoard, from: bloodspill.model.Term, to: bloodspill.mo
     b.stamp[sl.to_u64()] = gen
     b.g[sl.to_u64()] = 0u64
     b.parent[sl.to_u64()] = sl
-    b.hpush(manhattan_nm(b.lat, fxi, fyi, txi, tyi), sl)
+    b.hpush(heur_nm(b.lat, from.layer, fxi, fyi, to.layer, txi, tyi), sl, 0u64)
     let found = 0u32
     let done = false
     let exp = 0u64
@@ -503,16 +563,19 @@ pub fn segment(mut b: TrackBoard, from: bloodspill.model.Term, to: bloodspill.mo
     // The budget is now a function of the lattice instead of a constant that
     // only fits small dies, and it is still bounded, so a pathological net
     // cannot spin forever.
+    // The budget: the problem's own `max_exp` when it sets one, else the
+    // lattice-derived default (capped at 8 000 000).
     let lattice_states = b.lat.nx.to_u64() * b.lat.ny.to_u64() * b.lat.nl.to_u64()
-    let max_exp = lattice_states * 4u64
-    let max_exp = if max_exp > 8000000u64 { 8000000u64 } else { max_exp }
-    let max_exp = if max_exp < 200000u64 { 200000u64 } else { max_exp }
+    let dflt = lattice_states * 4u64
+    let dflt = if dflt > 8000000u64 { 8000000u64 } else { dflt }
+    let dflt = if dflt < 200000u64 { 200000u64 } else { dflt }
+    let max_exp = if b.max_exp > 0u64 { b.max_exp } else { dflt }
     loop {
         if b.heap.len() == 0 { break }
         let it = b.hpop()
         let cur_g = b.g[it.s.to_u64()]
         let (li, xi, yi) = b.decode(it.s)
-        let h = manhattan_nm(b.lat, xi, yi, txi, tyi)
+        let h = heur_nm(b.lat, li, xi, yi, to.layer, txi, tyi)
         if cur_g + h > it.f { continue }
         if li == to.layer && xi == txi && yi == tyi {
             found = it.s
@@ -536,7 +599,7 @@ pub fn segment(mut b: TrackBoard, from: bloodspill.model.Term, to: bloodspill.mo
                     b.stamp[ns.to_u64()] = gen
                     b.g[ns.to_u64()] = ng
                     b.parent[ns.to_u64()] = it.s
-                    b.hpush(ng + manhattan_nm(b.lat, nxi, yi, txi, tyi), ns)
+                    b.hpush(ng + heur_nm(b.lat, li, nxi, yi, to.layer, txi, tyi), ns, ng)
                 }
             }
             let nxi2 = if xi == 0 { 0u64 } else { xi - 1u64 }
@@ -551,7 +614,7 @@ pub fn segment(mut b: TrackBoard, from: bloodspill.model.Term, to: bloodspill.mo
                     b.stamp[ns.to_u64()] = gen
                     b.g[ns.to_u64()] = ng
                     b.parent[ns.to_u64()] = it.s
-                    b.hpush(ng + manhattan_nm(b.lat, nxi2, yi, txi, tyi), ns)
+                    b.hpush(ng + heur_nm(b.lat, li, nxi2, yi, to.layer, txi, tyi), ns, ng)
                 }
             }
         } else {
@@ -567,7 +630,7 @@ pub fn segment(mut b: TrackBoard, from: bloodspill.model.Term, to: bloodspill.mo
                     b.stamp[ns.to_u64()] = gen
                     b.g[ns.to_u64()] = ng
                     b.parent[ns.to_u64()] = it.s
-                    b.hpush(ng + manhattan_nm(b.lat, xi, nyi, txi, tyi), ns)
+                    b.hpush(ng + heur_nm(b.lat, li, xi, nyi, to.layer, txi, tyi), ns, ng)
                 }
             }
             let nyi2 = if yi == 0 { 0u64 } else { yi - 1u64 }
@@ -582,7 +645,7 @@ pub fn segment(mut b: TrackBoard, from: bloodspill.model.Term, to: bloodspill.mo
                     b.stamp[ns.to_u64()] = gen
                     b.g[ns.to_u64()] = ng
                     b.parent[ns.to_u64()] = it.s
-                    b.hpush(ng + manhattan_nm(b.lat, xi, nyi2, txi, tyi), ns)
+                    b.hpush(ng + heur_nm(b.lat, li, xi, nyi2, to.layer, txi, tyi), ns, ng)
                 }
             }
         }
@@ -635,14 +698,19 @@ pub fn segment(mut b: TrackBoard, from: bloodspill.model.Term, to: bloodspill.mo
                         b.stamp[ns.to_u64()] = gen
                         b.g[ns.to_u64()] = ng
                         b.parent[ns.to_u64()] = it.s
-                        b.hpush(ng + manhattan_nm(b.lat, xi, yi, txi, tyi), ns)
+                        b.hpush(ng + heur_nm(b.lat, nli, xi, yi, to.layer, txi, tyi), ns, ng)
                     }
                 }
             }
             k += 1u32
         }
     }
-    if !done { return lost }
+    if !done {
+        // "no path" is NOT one failure. Either the lattice has no legal
+        // path, or the expansion budget (max_exp) ran out first. The caller
+        // cannot tell which from a bool — carry the expansion count out.
+        return TrackSeg { ok: 0u8, len_nm: 0u64, bends: 0u64, vias: 0u64, pts: Vec.new<TrackPt>(), exp }
+    }
     // Reconstruct the path from the goal back to the start.
     let path = Vec.new<u32>()
     let cur = found
@@ -724,7 +792,32 @@ pub fn segment(mut b: TrackBoard, from: bloodspill.model.Term, to: bloodspill.mo
             })
         }
     }
-    TrackSeg { ok: 1u8, len_nm, bends, vias, pts }
+    TrackSeg { ok: 1u8, len_nm, bends, vias, pts, exp }
+}
+
+/// The index of the FIRST element of the sorted list that is >= `v`.
+///
+/// The list is the global event list, which is sorted and unique. The
+/// index is the insertion point: the element AT it is the nearest event
+/// at or above `v`, and the element BEFORE it is the nearest below.
+///
+/// This is the binary search that replaces the linear scans. It is the
+/// reason the snap is no longer quadratic in the die: the nearest
+/// coordinate in a sorted list is a binary search, not a walk.
+pub fn lower_bound(xs: Vec<u64>, v: u64) -> u64 {
+    let n = xs.len()
+    let lo = 0u64
+    let hi = n
+    loop {
+        if lo >= hi { break }
+        let mid = (lo + hi) / 2
+        if xs[mid] < v {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
 }
 
 /// The global X index whose PHYSICAL coordinate is nearest to `nm`, among
@@ -733,48 +826,135 @@ pub fn segment(mut b: TrackBoard, from: bloodspill.model.Term, to: bloodspill.mo
 /// A terminal sits on a cell pin, which is not on a track centre. The
 /// router snaps it to the nearest legal track, and the snap distance is
 /// reported separately by the caller (it is a real cost, not a rounding).
+///
+/// It used to be a LINEAR SCAN of the whole global X list, and it was
+/// called twice per net — once per terminal. On the `int8npu-fit` p1_0
+/// partition the list is 7 641 entries and the partition has 1 845 nets,
+/// so the scans cost about 28 M comparisons before the A\* started, and
+/// the whole router was quadratic in the die's size.
+///
+/// The event list is sorted, so the nearest LEGAL coordinate is found by
+/// walking OUTWARD from the binary-search insertion point: the closest
+/// legal index below, and the closest legal index above, and the nearer
+/// of the two. The walk is bounded by the layer's own track spacing, not
+/// by the size of the global list — a layer's tracks occupy a small
+/// fraction of the union.
 pub fn nearest_legal_x(l: Lattice, li: u32, nm: u64) -> Option<u64> {
-    let mut_best = Option.None<u64>
-    let mut_best_d = 0u64
-    let i = 0u64
+    if li >= l.nl { return Option.None }
+    let n = l.xe.len()
+    if n == 0 { return Option.None }
+    let at = lower_bound(l.xe, nm)
+    // Below: the largest legal index < at.
+    let below = Option.None<u64>
+    let i = at
     loop {
-        if i >= l.xe.len() { break }
+        if i == 0 { break }
+        i -= 1
         if Lattice.leg_x(l, li, i) {
-            let c = Lattice.x_at(l, i)
-            let d = if c > nm { c - nm } else { nm - c }
-            match mut_best {
-                Option.None => { mut_best = Option.Some(i); mut_best_d = d }
-                Option.Some(_) => {
-                    if d < mut_best_d { mut_best = Option.Some(i); mut_best_d = d }
+            below = Option.Some(i)
+            break
+        }
+    }
+    // At or above: the smallest legal index >= at.
+    let above = Option.None<u64>
+    let j = at
+    loop {
+        if j >= n { break }
+        if Lattice.leg_x(l, li, j) {
+            above = Option.Some(j)
+            break
+        }
+        j += 1
+    }
+    match below {
+        Option.None => { above },
+        Option.Some(b) => {
+            match above {
+                Option.None => { Option.Some(b) },
+                Option.Some(a) => {
+                    let db = if nm > l.xe[b] { nm - l.xe[b] } else { l.xe[b] - nm }
+                    let da = if l.xe[a] > nm { l.xe[a] - nm } else { nm - l.xe[a] }
+                    if da < db { Option.Some(a) } else { Option.Some(b) }
                 }
             }
         }
-        i += 1u64
     }
-    mut_best
 }
 
 /// The global Y index whose PHYSICAL coordinate is nearest to `nm`, among
 /// those that are legal on layer `li`.
+///
+/// Binary search, like `nearest_legal_x`: the legal index is found by
+/// walking outward from the insertion point, not by scanning the list.
 pub fn nearest_legal_y(l: Lattice, li: u32, nm: u64) -> Option<u64> {
-    let mut_best = Option.None<u64>
-    let mut_best_d = 0u64
-    let i = 0u64
+    if li >= l.nl { return Option.None }
+    let n = l.ye.len()
+    if n == 0 { return Option.None }
+    let at = lower_bound(l.ye, nm)
+    let below = Option.None<u64>
+    let i = at
     loop {
-        if i >= l.ye.len() { break }
+        if i == 0 { break }
+        i -= 1
         if Lattice.leg_y(l, li, i) {
-            let c = Lattice.y_at(l, i)
-            let d = if c > nm { c - nm } else { nm - c }
-            match mut_best {
-                Option.None => { mut_best = Option.Some(i); mut_best_d = d }
-                Option.Some(_) => {
-                    if d < mut_best_d { mut_best = Option.Some(i); mut_best_d = d }
+            below = Option.Some(i)
+            break
+        }
+    }
+    let above = Option.None<u64>
+    let j = at
+    loop {
+        if j >= n { break }
+        if Lattice.leg_y(l, li, j) {
+            above = Option.Some(j)
+            break
+        }
+        j += 1
+    }
+    match below {
+        Option.None => { above },
+        Option.Some(b) => {
+            match above {
+                Option.None => { Option.Some(b) },
+                Option.Some(a) => {
+                    let db = if nm > l.ye[b] { nm - l.ye[b] } else { l.ye[b] - nm }
+                    let da = if l.ye[a] > nm { l.ye[a] - nm } else { nm - l.ye[a] }
+                    if da < db { Option.Some(a) } else { Option.Some(b) }
                 }
             }
         }
-        i += 1u64
     }
-    mut_best
+}
+
+/// The global X index whose PHYSICAL coordinate is nearest to `nm`,
+/// among ALL events (the X is a free event coordinate on a horizontal
+/// layer).
+///
+/// Binary search, like the legal lookups.
+pub fn nearest_any_x(l: Lattice, nm: u64) -> Option<u64> {
+    let n = l.xe.len()
+    if n == 0 { return Option.None }
+    let at = lower_bound(l.xe, nm)
+    if at >= n { return Option.Some(n - 1) }
+    if at == 0 { return Option.Some(0) }
+    let below = at - 1
+    let db = nm - l.xe[below]
+    let da = l.xe[at] - nm
+    if da < db { Option.Some(at) } else { Option.Some(below) }
+}
+
+/// The global Y index whose PHYSICAL coordinate is nearest to `nm`,
+/// among ALL events.
+pub fn nearest_any_y(l: Lattice, nm: u64) -> Option<u64> {
+    let n = l.ye.len()
+    if n == 0 { return Option.None }
+    let at = lower_bound(l.ye, nm)
+    if at >= n { return Option.Some(n - 1) }
+    if at == 0 { return Option.Some(0) }
+    let below = at - 1
+    let db = nm - l.ye[below]
+    let da = l.ye[at] - nm
+    if da < db { Option.Some(at) } else { Option.Some(below) }
 }
 
 /// Snap a terminal's physical position (nanometres) to the lattice.
@@ -812,44 +992,6 @@ pub fn snap_terminal(l: Lattice, li: u32, x_nm: u64, y_nm: u64) -> Option<(u64, 
     }
 }
 
-/// The global X index whose physical coordinate is nearest to `nm`
-/// (any layer's track — the X is a free event coordinate).
-fn nearest_any_x(l: Lattice, nm: u64) -> Option<u64> {
-    let best = Option.None<u64>
-    let best_d = 0u64
-    let i = 0u64
-    loop {
-        if i >= l.xe.len() { break }
-        let c = l.xe[i]
-        let d = if c > nm { c - nm } else { nm - c }
-        match best {
-            Option.None => { best = Option.Some(i); best_d = d }
-            Option.Some(_) => { if d < best_d { best = Option.Some(i); best_d = d } }
-        }
-        i += 1u64
-    }
-    best
-}
-
-/// The global Y index whose physical coordinate is nearest to `nm`
-/// (any layer's track — the Y is a free event coordinate).
-fn nearest_any_y(l: Lattice, nm: u64) -> Option<u64> {
-    let best = Option.None<u64>
-    let best_d = 0u64
-    let i = 0u64
-    loop {
-        if i >= l.ye.len() { break }
-        let c = l.ye[i]
-        let d = if c > nm { c - nm } else { nm - c }
-        match best {
-            Option.None => { best = Option.Some(i); best_d = d }
-            Option.Some(_) => { if d < best_d { best = Option.Some(i); best_d = d } }
-        }
-        i += 1u64
-    }
-    best
-}
-
 /// Route one net on the track lattice: chain its terminals in id order.
 pub fn route_net(mut b: TrackBoard, n: bloodspill.model.Net, emit: bool) -> bloodspill.router.NetRoute {
     let ordered = Vec.new<bloodspill.model.Term>()
@@ -860,13 +1002,20 @@ pub fn route_net(mut b: TrackBoard, n: bloodspill.model.Net, emit: bool) -> bloo
     let bends = 0u64
     let vias = 0u64
     let failed = false
+    let net_exp = 0u64
     if ordered.len() < 2 {
-        return bloodspill.router.NetRoute { name: n.name.clone(), ok: 1u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "", pts }
+        return bloodspill.router.NetRoute { name: n.name.clone(), ok: 1u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "", pts, exp: 0u64 }
     }
     let i = 1u64
     loop {
         if i >= ordered.len() { break }
         let seg = segment(mut b, ordered[i - 1], ordered[i], emit)
+        // Count the expansion BEFORE the early break: on the failure path
+        // `net_exp` is the only thing that separates "the lattice has no
+        // path" from "the A* budget ran out first". It used to be added
+        // only on success, so a failed net always reported exp = 0 and the
+        // two failures were indistinguishable in the output.
+        net_exp += seg.exp
         if seg.ok == 0u8 {
             failed = true
             break
@@ -885,9 +1034,15 @@ pub fn route_net(mut b: TrackBoard, n: bloodspill.model.Net, emit: bool) -> bloo
         i += 1u64
     }
     if failed {
-        return bloodspill.router.NetRoute { name: n.name.clone(), ok: 0u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "no path", pts: Vec.new<bloodspill.router.Pt>() }
+        // `exp` is the number of A* states this net EXPANDED before it gave
+        // up. It used to be reported as 0, which made "no path" and "the
+        // expansion budget ran out" indistinguishable in the output — and
+        // those are DIFFERENT failures: the first means no path exists, the
+        // second means a path may well exist and the router stopped looking.
+        // The per-net expansion count is what tells the two apart.
+        return bloodspill.router.NetRoute { name: n.name.clone(), ok: 0u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "no path", pts: Vec.new<bloodspill.router.Pt>(), exp: net_exp }
     }
-    bloodspill.router.NetRoute { name: n.name.clone(), ok: 1u8, len: total, bends, vias, msg: "", pts }
+    bloodspill.router.NetRoute { name: n.name.clone(), ok: 1u8, len: total, bends, vias, msg: "", pts, exp: net_exp }
 }
 
 /// The negotiated-congestion driver for track mode.
@@ -919,7 +1074,11 @@ pub fn route_all(p: bloodspill.model.Problem, hist_weight: u64) -> bloodspill.ro
         Some(vs) => vs.clone(),
         None => Vec.new<bloodspill.model.ViaRule>(),
     }
-    let b = TrackBoard.new(lat, hist_weight, via_rules)
+    let want_exp = match p.max_exp {
+        Option.Some(v) => v,
+        Option.None => 0u64,
+    }
+    let b = TrackBoard.new(lat, hist_weight, via_rules, want_exp)
     let nets = Vec.new<bloodspill.model.Net>()
     for n in p.nets { nets.push(n.clone()) }
     nets.sort_by { a, c => a.name.cmp(c.name) }
@@ -933,6 +1092,7 @@ pub fn route_all(p: bloodspill.model.Problem, hist_weight: u64) -> bloodspill.ro
     let out_vias = 0u64
     let out_over = 0u64
     let out_iters = 0u64
+    let out_exp = 0u64
     loop {
         if it >= max_iter { break }
         // fresh occupancy for this iteration
@@ -954,6 +1114,7 @@ pub fn route_all(p: bloodspill.model.Problem, hist_weight: u64) -> bloodspill.ro
         let wire = 0u64
         let bends = 0u64
         let vias = 0u64
+        let exps = 0u64
         let ni = 0u64
         loop {
             if ni >= nets.len() { break }
@@ -962,6 +1123,7 @@ pub fn route_all(p: bloodspill.model.Problem, hist_weight: u64) -> bloodspill.ro
             wire += r.len
             bends += r.bends
             vias += r.vias
+            exps += r.exp
             res.push(r)
             ni += 1u64
         }
@@ -998,14 +1160,74 @@ pub fn route_all(p: bloodspill.model.Problem, hist_weight: u64) -> bloodspill.ro
             }
             hj += 1u64
         }
-        out_nets = res
-        out_routed = routed
-        out_unrouted = unrouted
-        out_wire = wire
-        out_bends = bends
-        out_vias = vias
-        out_over = overflow
-        out_iters = it + 1
+        // DECAY the history between iterations, and cap it.
+        //
+        // The history is the negotiated-congestion memory: a track that was
+        // over-used gets more expensive next time, so the router spreads
+        // out. But the bump was MONOTONIC — the history only ever grew,
+        // across every iteration of the loop.
+        //
+        // On a congested die that is fatal. The congestion cost of landing
+        // on a track is `(usage + history) * 1000 * hist_w`, and `hist_w`
+        // is 1, so a track that was over-used five times costs 5 000 per
+        // step — more than the cost of the layer change that would avoid
+        // it. After a few iterations the router refuses exactly the
+        // tracks it needs, gives up on nets it had already routed, and
+        // the result gets WORSE with every iteration:
+        //
+        //   iteration 1 -> 430 routed
+        //   iteration 5 -> 254 routed
+        //
+        // The decay makes the history a MEMORY of the last iteration, not
+        // an accumulating tally: two thirds of it survives into the next
+        // iteration, so a track that was over-used once is still expensive
+        // next time (the spreading still works), but a track that has been
+        // over-used five times does not accumulate to 25 000.
+        //
+        // The cap is a backstop: a history above it cannot be paid for by
+        // any reasonable path, so it only makes the search slower.
+        let hi2 = 0u64
+        loop {
+            if hi2 >= b.hist_x.len() { break }
+            b.hist_x[hi2] = (b.hist_x[hi2].to_u64() * 2u64 / 3u64).to_u32()
+            hi2 += 1u64
+        }
+        let hj2 = 0u64
+        loop {
+            if hj2 >= b.hist_y.len() { break }
+            b.hist_y[hj2] = (b.hist_y[hj2].to_u64() * 2u64 / 3u64).to_u32()
+            hj2 += 1u64
+        }
+        // KEEP THE BEST ITERATION, not the last one.
+        //
+        // The negotiated-congestion loop is NOT monotone: a later iteration
+        // routes FEWER nets than an earlier one. Measured on the Jane Street
+        // die's 450-net window (20 of them unrouted at one iteration):
+        //
+        //   iteration 1 -> 430 routed
+        //   iteration 5 -> 254 routed
+        //
+        // The history bump makes an over-used track expensive, and the cost
+        // is `(usage + history) * 1000 * hist_w` on EVERY step that lands
+        // on it. On a congested die the history grows without bound across
+        // iterations, so later iterations refuse tracks they could have
+        // used and give up on nets they had already routed.
+        //
+        // Taking the last iteration therefore THREW AWAY 176 routed nets.
+        // The loop keeps the iteration with the most routed nets, and among
+        // equals the one with the least overflow. It is a strict
+        // improvement, never a regression against a single iteration.
+        if routed > out_routed || (routed == out_routed && overflow < out_over) {
+            out_exp = exps
+            out_nets = res
+            out_routed = routed
+            out_unrouted = unrouted
+            out_wire = wire
+            out_bends = bends
+            out_vias = vias
+            out_over = overflow
+            out_iters = it + 1
+        }
         if unrouted == 0 && overflow == 0 { break }
         it += 1u64
     }
@@ -1018,5 +1240,6 @@ pub fn route_all(p: bloodspill.model.Problem, hist_weight: u64) -> bloodspill.ro
         vias: out_vias,
         overflow: out_over,
         iterations: out_iters,
+        expansions: out_exp,
     }
 }

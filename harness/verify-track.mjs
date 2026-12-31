@@ -31,6 +31,11 @@
  *  6. **Spacing** — two wires on the same layer are never closer than
  *     `width + spacing` unless they share a track (that is congestion, and
  *     the negotiator's business, not a legality error).
+ *  7. **Net coverage** — every net of the problem appears in the result,
+ *     and every net of the result is a net of the problem. A net missing
+ *     from the result is a net the summary must say is missing; a net in
+ *     the result that is NOT in the problem is a phantom the result must
+ *     not contain.
  *
  * The result is a verdict + the numbers behind it. Exit code 0 when the
  * route is legal, 1 otherwise.
@@ -185,10 +190,31 @@ function viaLegal(lo, hi, x, y) {
 }
 
 const problemNets = new Map((problem.nets ?? []).map((n) => [n.name, n]));
+const resultNetNames = new Set((result.nets ?? []).map((n) => n.name));
+
+// MEASURED 2026-12-30: the track verifier checked NEITHER direction of net
+// coverage. A result that carried a net the problem never asked for was
+// PRINTED as a defect and then exited 0, and a problem net that was absent
+// from the result entirely was not detected at all — a result with zero nets
+// verified as "ok": true against a one-net problem.
+//
+// Both are fatal: the first is a phantom the router never routed, the second
+// is a net the router never answered for. Both are counted, reported, and
+// enforced in the exit code.
+let unknownNets = 0;
+let missingNets = 0;
+
+for (const n of problem.nets ?? []) {
+  if (!resultNetNames.has(n.name)) {
+    missingNets += 1;
+    problems.push(`net ${n.name} missing from result`);
+  }
+}
 
 for (const net of result.nets ?? []) {
   const pn = problemNets.get(net.name);
   if (!pn) {
+    unknownNets += 1;
     problems.push(`net ${net.name}: in the result but not in the problem`);
     continue;
   }
@@ -332,6 +358,7 @@ for (let li = 0; li < layers.length; li += 1) {
 
 const geomRouted = (result.nets ?? []).filter((n) => n.ok === 1).length;
 const summary = {
+  schema_version: "bloodspill.verify-track/v1",
   problem: problem.name,
   mode: result.mode ?? "track",
   layers: layers.length,
@@ -346,6 +373,10 @@ const summary = {
   viaViolations,
   terminalMisses,
   spacingViolations,
+  // Net coverage, both directions. A non-zero count on either side is a
+  // fatal defect: a phantom net, or a net the router never answered for.
+  unknownNets,
+  missingNets,
   countsMatch: result.routed === geomRouted && result.unrouted === (result.nets ?? []).length - geomRouted,
   // The snap distance is the model's honest cost: how far the route moved
   // from each pin it was asked to reach, because a pin is not on a track.
@@ -362,8 +393,18 @@ const summary = {
     viaViolations === 0 &&
     terminalMisses === 0 &&
     spacingViolations === 0 &&
+    unknownNets === 0 &&
+    missingNets === 0 &&
     result.routed === geomRouted,
 };
 console.log(JSON.stringify(summary));
 if (problems.length > 0) console.error(problems.slice(0, 20).join("\n"));
-process.exit(summary.ok ? 0 : 1);
+// MEASURED 2026-12-30: the exit code depended only on `summary.ok`, so a
+// net in the result but not in the problem was PRINTED as a defect and then
+// exited 0. `verify.mjs` had the same defect and was fixed upstream in
+// 2e37741e0; the track verifier was left behind.
+//
+// Every collected problem is a defect the verifier exists to catch, so any
+// problem must fail the gate. `summary.ok` stays as the geometric verdict,
+// and the exit code is the conjunction of the two.
+process.exit(summary.ok && problems.length === 0 ? 0 : 1);

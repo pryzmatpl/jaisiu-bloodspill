@@ -1,0 +1,21 @@
+{
+  "name": "smoke-quickstart",
+  "grid_um": 1.0,
+  "die_x1": 10,
+  "die_y1": 10,
+  "max_iter": 2,
+  "layers": [
+    { "horizontal": true, "cost": 1, "via_ok": true, "track_step": 1 },
+    { "horizontal": false, "cost": 1, "via_ok": true, "track_step": 1 }
+  ],
+  "nets": [
+    {
+      "name": "n0",
+      "kind": 0,
+      "terms": [
+        { "id": 1, "x": 1, "y": 1, "layer": 0 },
+        { "id": 2, "x": 8, "y": 1, "layer": 0 }
+      ]
+    }
+  ]
+}

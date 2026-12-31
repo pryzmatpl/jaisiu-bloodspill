@@ -121,11 +121,29 @@ The Jane Street chip is the design whose OpenROAD detailed router is wedged
 (86 389 instances, 43 868 nets) on the `sg13cmos5l` PDK, so it is the one
 delivered design where both router modes can be measured on the SAME input.
 
-| mode | routed | unrouted | ms | verifier |
-|---|---|---|---|---|
-| uniform grid, 10 µm | **43 827** | 0 | 14 940 | `verify.mjs` → ok |
-| track mode, decimation 2 | 42 205 | 1 622 | 162 414 | `verify-track.mjs` → ok |
-| track mode, decimation 4 | 43 550 | 277 | 65 872 | `verify-track.mjs` → ok |
+| mode | routed | unrouted | ms | verifier | pin reach (`verify-pin-reach.mjs`) |
+|---|---|---|---|---|---|
+| uniform grid, 10 µm | **43 827** | 0 | 14 940 | `verify.mjs` → ok | not checked by that verifier |
+| track mode, decimation 2 | 42 205 | 1 622 | 162 414 | `verify-track.mjs` → ok | **FAILS — 54.6 % of pins missed** |
+| track mode, decimation 4 | 43 550 | 277 | 33 051 | `verify-track.mjs` → ok | **FAILS — 90.5 % of pins missed** |
+
+The decimation-4 wall is **33 051 ms**, as recorded in
+`docs/real-dies/jane-street-tt.json` (`modes.track-dec4.ms`). An earlier
+revision of this file printed 65 872 ms for that cell; the committed record
+is the source of truth and the prose was the stale side. The
+decimation-4 mode is **not** a routed result in any case (90.5 % of its pins
+are missed), so its wall is not a routing-speed figure.
+
+The two decimated modes pass `verify-track.mjs` (the route reaches each
+terminal's *snapped* position) but **fail `verify-pin-reach.mjs`**: the
+decimated lattice's nearest legal track is a median of 840 nm (dec2) or
+1 680 nm (dec4) from the pin centre, while a Metal1 pin's half-height is a
+median of 335 nm — so the wire centre-line lands outside the pin shape.
+Those two numbers are **not** routed nets; only the full-track mode is:
+
+| mode | routed | unrouted | ms | verifier | pin reach |
+|---|---|---|---|---|---|
+| track mode, decimation 1 | 38 057 | 5 770 | 648 241 | `verify-track.mjs` → ok | **ok — 76 114 of 76 114 pins touched** |
 
 **Track mode is the one that answers the question the design asks.** A
 uniform-grid route is legal on a 10 µm box grid that the PDK does not have.
@@ -135,9 +153,13 @@ width, spacing and via rules:
 * 0 track violations — every point is on a real track of its layer;
 * 0 illegal steps — a wire only moves along its layer's own axis;
 * 0 via violations — every via is a pair the PDK joins, at a legal site;
-* 0 terminal misses — every pin is reached, at its **snapped** position
+* 0 terminal misses — every pin is *reached at its snapped position*
   (a cell pin is not on a track centre; the snap distance is reported: max
-  840 nm / median 420 nm at decimation 2);
+  840 nm / median 420 nm at decimation 2). That is `verify-track.mjs`'s
+  claim, NOT pin reach: the wire must physically overlap the pin rectangle,
+  and `verify-pin-reach.mjs` is the separate verifier that checks it — the
+  decimated modes FAIL it (54.6 % / 90.5 % pins missed), and only
+  decimation 1 passes both;
 * 0 spacing violations — no two wires on a layer are closer than
   `width + spacing` unless they share a track.
 

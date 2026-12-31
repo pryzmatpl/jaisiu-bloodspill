@@ -1,5 +1,9 @@
-/// `bloodspill route <problem.json> [--json]` — read a routing problem,
-/// run the negotiated-congestion router, print the result.
+/// `bloodspill` — a multi-layer digital grid router.
+///
+/// Usage:
+///   bloodspill <problem.json>          route the problem, print one JSON line
+///   bloodspill -h | --help            print this help and exit 0
+///   bloodspill -v | --version         print the version and exit 0
 ///
 /// The problem's `track_mode` decides which router runs:
 ///   * absent or false — the legacy uniform box grid (`bloodspill.run`);
@@ -10,16 +14,66 @@
 /// claim a track route that the uniform grid produced (or the reverse).
 namespace bloodspill
 
+/// The package version. Mirrors `package.blood` — `--version` prints this.
+pub fn version() -> str { "0.2.0" }
+
+/// The schema of the result document.
+pub fn result_schema() -> str { "bloodspill.result/v1" }
+
+/// The help text. One string so the CLI and its tests read the same words.
+fn usage_text() -> str {
+    "usage: bloodspill <problem.json>\n\nA multi-layer digital grid router (A* + negotiated congestion).\nReads a routing problem JSON and writes ONE JSON line of metrics to\nstandard output.\n\nCommands:\n  bloodspill <problem.json>     route the problem\n\nOptions:\n  -h, --help                   print this help and exit 0\n  -v, --version                print the version and exit 0\n\nThe problem's track_mode decides which router runs: absent or false uses\nthe uniform grid, true routes on the PDK's real tracks.\n\nExit codes:\n  0  the router ran (the result JSON says whether every net routed)\n  2  usage error — unknown option or missing argument\n  3  input error — the problem file is missing, unreadable or malformed\n  1  an internal / toolchain failure\n"
+}
+
+/// True when the argument is a help flag.
+fn is_help(a: str) -> bool {
+    a == "-h" || a == "--help"
+}
+
+/// True when the argument is a version flag.
+fn is_version(a: str) -> bool {
+    a == "-v" || a == "--version"
+}
+
+/// True when the argument looks like an option rather than a file path.
+fn is_flag(a: str) -> bool {
+    a.starts_with("-")
+}
+
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() == 0 {
-            std.sys.Stdio.eprintln("usage: bloodspill route <problem.json>")
-            return 1
+            std.sys.Stdio.eprintln(usage_text())
+            return 2
         }
-        let path = args[0]
-        let text = std.sys.Fs.read_text(path)?
-        let p = std.json.decode<bloodspill.model.Problem>(text)?
+        let first = args[0]
+        if is_help(first) {
+            std.sys.Stdio.write_out(usage_text()) catch { _ => return 1 }
+            return 0
+        }
+        if is_version(first) {
+            std.sys.Stdio.write_out("bloodspill ${version()}\n") catch { _ => return 1 }
+            return 0
+        }
+        if is_flag(first) {
+            std.sys.Stdio.eprintln("bloodspill: unknown option: ${first}")
+            std.sys.Stdio.eprintln(usage_text())
+            return 2
+        }
+        let path = first
+        let text = std.sys.Fs.read_text(path) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodspill: cannot read problem file: ${path}")
+                return 3
+            }
+        }
+        let p = std.json.decode<bloodspill.model.Problem>(text) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodspill: malformed problem JSON: ${path}")
+                return 3
+            }
+        }
         let track_on = match p.track_mode {
             Some(v) => v,
             None => false,
@@ -32,6 +86,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
         }
         let ms = std.time.Timer.elapsed_ms(t)
         let res = ResultOut {
+            schema_version: result_schema(),
             routed: r.routed,
             unrouted: r.unrouted,
             wire: r.wire,
@@ -39,6 +94,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
             vias: r.vias,
             overflow: r.overflow,
             iterations: r.iterations,
+            expansions: r.expansions,
             runtime_ms: ms,
             mode: if track_on { "track" } else { "grid" },
             nets: r.nets,
@@ -52,6 +108,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
 
 @derive(std.Json)
 pub struct ResultOut {
+    /// The schema of this document: `bloodspill.result/v1`.
+    schema_version: str,
     routed: u64,
     unrouted: u64,
     wire: u64,
@@ -59,6 +117,9 @@ pub struct ResultOut {
     vias: u64,
     overflow: u64,
     iterations: u64,
+    /// The A* states expanded over the whole run — a MEASUREMENT of the
+    /// search effort.
+    expansions: u64,
     runtime_ms: u64,
     /// Which router ran: "track" or "grid".
     ///

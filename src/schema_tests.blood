@@ -1,0 +1,34 @@
+namespace bloodspill.schematests
+
+@derive(std.Json)
+pub struct Probe {
+    schema_version: str,
+    name: str,
+}
+
+@derive(std.Json)
+pub struct ProbeOpt {
+    schema_version: Option<str>,
+    name: str,
+}
+
+test "a problem without schema_version still decodes (backward compatible)" {
+    let p = std.json.decode<ProbeOpt>("{\"name\":\"x\"}") catch {
+        _ => ProbeOpt { schema_version: Option.Some("decode-failed"), name: "" }
+    }
+    assert p.name == "x"
+    assert p.schema_version == Option.None
+}
+
+test "a problem with schema_version AND an unknown field decodes" {
+    let p = std.json.decode<ProbeOpt>("{\"schema_version\":\"bloodspill.problem/v1\",\"name\":\"x\",\"unknown\":7}") catch {
+        _ => ProbeOpt { schema_version: Option.Some("decode-failed"), name: "" }
+    }
+    assert p.name == "x"
+    assert p.schema_version == Option.Some("bloodspill.problem/v1")
+}
+
+test "the result struct encodes its schema_version" {
+    let out = std.json.encode<Probe>(Probe { schema_version: bloodspill.result_schema(), name: "r" })
+    assert out.contains("\"schema_version\":\"bloodspill.result/v1\"")
+}

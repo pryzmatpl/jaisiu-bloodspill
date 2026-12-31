@@ -33,11 +33,22 @@ pub struct NetRoute {
     vias: u64,
     msg: str,
     pts: Vec<Pt>,
+    /// The A* states expanded to route this net. A MEASUREMENT of search
+    /// effort, not a result.
+    exp: u64,
 }
 
 /// The whole-run outcome.
 pub struct RouteResult {
     nets: Vec<NetRoute>,
+    /// The total number of A* states expanded over the whole run.
+    ///
+    /// A MEASUREMENT of the search effort, not a result. It is what
+    /// separates "the router explored the die" from "the router explored
+    /// the path": a segment that spans 760 events should cost tens of
+    /// expansions, and one that costs tens of thousands is the router
+    /// walking the lattice one event at a time.
+    expansions: u64,
     routed: u64,
     unrouted: u64,
     wire: u64,
@@ -371,9 +382,10 @@ pub fn route_net(mut b: Board, n: bloodspill.model.Net, emit: bool) -> NetRoute 
     let total = 0u64
     let bends = 0u64
     let vias = 0u64
+    let exp = 0u64
     let failed = false
     if ordered.len() < 2 {
-        return NetRoute { name: n.name.clone(), ok: 1u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "", pts }
+        return NetRoute { name: n.name.clone(), ok: 1u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "", pts, exp: 0u64 }
     }
     let i = 1u64
     loop {
@@ -395,7 +407,7 @@ pub fn route_net(mut b: Board, n: bloodspill.model.Net, emit: bool) -> NetRoute 
         i += 1
     }
     if failed {
-        return NetRoute { name: n.name.clone(), ok: 0u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "no path", pts: Vec.new<Pt>() }
+        return NetRoute { name: n.name.clone(), ok: 0u8, len: 0u64, bends: 0u64, vias: 0u64, msg: "no path", pts: Vec.new<Pt>(), exp: 0u64 }
     }
-    NetRoute { name: n.name.clone(), ok: 1u8, len: total, bends, vias, msg: "", pts }
+    NetRoute { name: n.name.clone(), ok: 1u8, len: total, bends, vias, msg: "", pts, exp }
 }
